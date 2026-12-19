@@ -34,6 +34,17 @@ func newCustomTLSKeyPair(certfile, keyfile string) (*tls.Certificate, error) {
 	return &tlsCert, nil
 }
 
+// newCustomTLSKeyPairFromPEM builds a TLS certificate from in-memory PEM
+// material. tls.X509KeyPair validates the PEM encoding, the private key format,
+// and that the certificate and key match; no private key bytes are retained.
+func newCustomTLSKeyPairFromPEM(certPEM, keyPEM []byte) (*tls.Certificate, error) {
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return &tlsCert, nil
+}
+
 func newRandomTLSKeyPair() (*tls.Certificate, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -82,6 +93,15 @@ func newCertPool(caPath string) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if err := appendCertsFromFile(pool, caPath); err != nil {
 		return nil, err
+	}
+	return pool, nil
+}
+
+// newCertPoolFromPEM builds a CertPool from in-memory PEM CA certificates.
+func newCertPoolFromPEM(caPEM []byte) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("failed to parse CA certificate: no valid PEM certificates found")
 	}
 	return pool, nil
 }
@@ -160,8 +180,26 @@ func newClientTLSConfig(
 
 	base.ServerName = serverName
 
+	var caPEM []byte
+	if caPath != "" {
+		var err error
+		caPEM, err = os.ReadFile(caPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := applyClientTLSVerification(base, caPEM, useSystemCa, systemCertPool); err != nil {
+		return nil, err
+	}
+	return base, nil
+}
+
+// applyClientTLSVerification configures the CA trust source and the server
+// verification mode. It is shared by the file and memory client TLS builders so
+// the two sources have identical security semantics.
+func applyClientTLSVerification(base *tls.Config, caPEM []byte, useSystemCa bool, systemCertPool func() (*x509.CertPool, error)) error {
 	switch {
-	case caPath != "" && useSystemCa:
+	case len(caPEM) > 0 && useSystemCa:
 		// SystemCertPool returns a copy, so appending does not change the system pool.
 		// Design basis: Go 1.26.7 crypto/x509/verify.go:559-573 first uses the
 		// Windows/macOS verifier, then falls back to Go verification using only the
@@ -169,22 +207,21 @@ func newClientTLSConfig(
 		// tested here; preserve the system pool instead of copying its subjects.
 		pool, err := systemCertPool()
 		if err != nil {
-			return nil, fmt.Errorf("failed to load system CA pool: %w", err)
+			return fmt.Errorf("failed to load system CA pool: %w", err)
 		}
 		if pool == nil {
-			return nil, fmt.Errorf("failed to load system CA pool: no pool returned")
+			return fmt.Errorf("failed to load system CA pool: no pool returned")
 		}
-		if err := appendCertsFromFile(pool, caPath); err != nil {
-			return nil, err
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("failed to parse CA certificate: no valid PEM certificates found")
 		}
 		base.RootCAs = pool
 		base.InsecureSkipVerify = false
-	case caPath != "":
-		pool, err := newCertPool(caPath)
+	case len(caPEM) > 0:
+		pool, err := newCertPoolFromPEM(caPEM)
 		if err != nil {
-			return nil, err
+			return err
 		}
-
 		base.RootCAs = pool
 		base.InsecureSkipVerify = false
 	case useSystemCa:
@@ -194,7 +231,44 @@ func newClientTLSConfig(
 	default:
 		base.InsecureSkipVerify = true
 	}
+	return nil
+}
 
+// NewClientTLSConfigFromMaterial builds a client *tls.Config from in-memory PEM
+// material. certPEM/keyPEM may be empty to skip mTLS; caPEM may be empty to
+// fall back to the system CA store (or to skip verification when useSystemCa is
+// also false). The material is parsed directly into crypto/tls structures and is
+// never written to disk.
+func NewClientTLSConfigFromMaterial(certPEM, keyPEM, caPEM []byte, serverName string, useSystemCa bool) (*tls.Config, error) {
+	return newClientTLSConfigFromMaterial(certPEM, keyPEM, caPEM, serverName, useSystemCa, x509.SystemCertPool)
+}
+
+func newClientTLSConfigFromMaterial(
+	certPEM, keyPEM, caPEM []byte,
+	serverName string,
+	useSystemCa bool,
+	systemCertPool func() (*x509.CertPool, error),
+) (*tls.Config, error) {
+	if len(certPEM) > 0 && len(keyPEM) == 0 {
+		return nil, fmt.Errorf("tls material: client certificate provided without a private key")
+	}
+	if len(keyPEM) > 0 && len(certPEM) == 0 {
+		return nil, fmt.Errorf("tls material: private key provided without a client certificate")
+	}
+
+	base := &tls.Config{}
+	if len(certPEM) > 0 && len(keyPEM) > 0 {
+		cert, err := newCustomTLSKeyPairFromPEM(certPEM, keyPEM)
+		if err != nil {
+			return nil, err
+		}
+		base.Certificates = []tls.Certificate{*cert}
+	}
+
+	base.ServerName = serverName
+	if err := applyClientTLSVerification(base, caPEM, useSystemCa, systemCertPool); err != nil {
+		return nil, err
+	}
 	return base, nil
 }
 

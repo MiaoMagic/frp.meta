@@ -153,6 +153,11 @@ func validateTransportConfig(c *v1.ClientTransportConfig) (Warning, error) {
 		}
 	}
 
+	// In-memory TLS material is mutually exclusive with the file-based fields.
+	if c.TLS.Material != nil && (c.TLS.CertFile != "" || c.TLS.KeyFile != "" || c.TLS.TrustedCaFile != "") {
+		errs = AppendError(errs, fmt.Errorf("transport.tls.material is mutually exclusive with transport.tls.certFile/keyFile/trustedCaFile"))
+	}
+
 	if !lo.FromPtr(c.TLS.Enable) {
 		checkTLSConfig := func(name string, value string) Warning {
 			if value != "" {
@@ -164,6 +169,9 @@ func validateTransportConfig(c *v1.ClientTransportConfig) (Warning, error) {
 		warnings = AppendError(warnings, checkTLSConfig("transport.tls.certFile", c.TLS.CertFile))
 		warnings = AppendError(warnings, checkTLSConfig("transport.tls.keyFile", c.TLS.KeyFile))
 		warnings = AppendError(warnings, checkTLSConfig("transport.tls.trustedCaFile", c.TLS.TrustedCaFile))
+		if c.TLS.Material != nil {
+			warnings = AppendError(warnings, fmt.Errorf("transport.tls.material is invalid when transport.tls.enable is false"))
+		}
 		// wss keeps TLS on regardless of transport.tls.enable.
 		if c.TLS.UseSystemCa && c.Protocol != "wss" {
 			errs = AppendError(errs, fmt.Errorf("transport.tls.useSystemCa requires transport.tls.enable to be true unless transport.protocol is wss"))

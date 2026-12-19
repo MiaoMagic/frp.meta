@@ -106,6 +106,42 @@ type TLSConfig struct {
 	// ServerName specifies the custom server name of tls certificate. By
 	// default, server name if same to ServerAddr.
 	ServerName string `json:"serverName,omitempty"`
+	// Material supplies TLS material from memory as an alternative to the
+	// CertFile/KeyFile/TrustedCaFile paths. It is mutually exclusive with those
+	// file fields and is never serialized to configuration files. The raw bytes
+	// are owned by the caller and are never logged, snapshotted, or persisted.
+	Material *TLSMaterial `json:"-"`
+}
+
+// TLSMaterial carries PEM-encoded TLS material supplied in memory. It supports
+// CA roots, a client certificate chain, and the matching private key for mTLS.
+// Fields are deliberately excluded from JSON/YAML/TOML serialization so private
+// key material cannot leak through configuration, status, snapshots, or logs.
+//
+// Ownership: the raw bytes are owned by the caller. The frp runtime never
+// mutates or persists them; it only parses them into crypto/tls structures. A
+// shallow copy shares the underlying byte slices, so use Clone for a deep copy.
+type TLSMaterial struct {
+	// TrustedCA is one or more PEM-encoded CA certificates used to verify the
+	// server certificate.
+	TrustedCA []byte `json:"-"`
+	// Certificate is a PEM-encoded certificate chain (leaf first).
+	Certificate []byte `json:"-"`
+	// PrivateKey is a PEM-encoded private key matching Certificate.
+	PrivateKey []byte `json:"-"`
+}
+
+// Clone returns a deep copy of the material, copying the underlying byte slices
+// so callers can mutate the copy without affecting the original (or vice versa).
+func (m *TLSMaterial) Clone() *TLSMaterial {
+	if m == nil {
+		return nil
+	}
+	return &TLSMaterial{
+		TrustedCA:   append([]byte(nil), m.TrustedCA...),
+		Certificate: append([]byte(nil), m.Certificate...),
+		PrivateKey:  append([]byte(nil), m.PrivateKey...),
+	}
 }
 
 // NatTraversalConfig defines configuration options for NAT traversal

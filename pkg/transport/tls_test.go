@@ -248,3 +248,213 @@ func TestClientTLSConfigHandshake(t *testing.T) {
 		})
 	}
 }
+
+// newSelfSignedCertWithKey generates a self-signed CA certificate and returns
+// the parsed certificate together with its PEM-encoded cert and key material.
+func newSelfSignedCertWithKey(t *testing.T, name string) (tls.Certificate, []byte, []byte) {
+	t.Helper()
+	return newCertMaterial(t, name, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+}
+
+func newCertMaterial(t *testing.T, name string, notBefore, notAfter time.Time) (tls.Certificate, []byte, []byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	template := x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		Subject:               pkix.Name{CommonName: name},
+		DNSNames:              []string{name},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	return cert, certPEM, keyPEM
+}
+
+func TestNewClientTLSConfigFromMaterialVerification(t *testing.T) {
+	_, systemPEM, _ := newSelfSignedCertWithKey(t, "system.example.com")
+	_, filePEM, _ := newSelfSignedCertWithKey(t, "file.example.com")
+
+	systemPool := x509.NewCertPool()
+	require.True(t, systemPool.AppendCertsFromPEM(systemPEM))
+	filePool := x509.NewCertPool()
+	require.True(t, filePool.AppendCertsFromPEM(filePEM))
+	combinedPool := systemPool.Clone()
+	require.True(t, combinedPool.AppendCertsFromPEM(filePEM))
+
+	for _, test := range []struct {
+		name               string
+		caPEM              []byte
+		useSystemCa        bool
+		insecureSkipVerify bool
+		wantPool           *x509.CertPool
+	}{
+		{name: "no trust source", insecureSkipVerify: true},
+		{name: "memory CA only", caPEM: filePEM, wantPool: filePool},
+		{name: "system CA only", useSystemCa: true},
+		{name: "system and memory CAs", caPEM: filePEM, useSystemCa: true, wantPool: combinedPool},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var loadedPool *x509.CertPool
+			loads := 0
+			loadSystemPool := func() (*x509.CertPool, error) {
+				loads++
+				loadedPool = systemPool.Clone()
+				return loadedPool, nil
+			}
+			cfg, err := newClientTLSConfigFromMaterial(nil, nil, test.caPEM, "example.com", test.useSystemCa, loadSystemPool)
+			require.NoError(t, err)
+			require.Equal(t, "example.com", cfg.ServerName)
+			require.Equal(t, test.insecureSkipVerify, cfg.InsecureSkipVerify)
+			if test.wantPool == nil {
+				require.Nil(t, cfg.RootCAs)
+			} else {
+				require.NotNil(t, cfg.RootCAs)
+				require.True(t, cfg.RootCAs.Equal(test.wantPool))
+			}
+			if len(test.caPEM) > 0 && test.useSystemCa {
+				require.Equal(t, 1, loads)
+				require.Same(t, loadedPool, cfg.RootCAs, "append to the returned system pool")
+			} else {
+				require.Zero(t, loads)
+			}
+		})
+	}
+}
+
+func TestNewClientTLSConfigFromMaterialErrors(t *testing.T) {
+	_, certPEM, keyPEM := newSelfSignedCertWithKey(t, "localhost")
+	_, _, otherKeyPEM := newSelfSignedCertWithKey(t, "other")
+
+	for _, test := range []struct {
+		name        string
+		certPEM     []byte
+		keyPEM      []byte
+		caPEM       []byte
+		useSystemCa bool
+		wantErr     string
+	}{
+		{name: "cert without key", certPEM: certPEM, wantErr: "certificate provided without a private key"},
+		{name: "key without cert", keyPEM: keyPEM, wantErr: "private key provided without a client certificate"},
+		{name: "invalid cert pem", certPEM: []byte("not a pem"), keyPEM: keyPEM, wantErr: "failed to find any PEM data"},
+		{name: "invalid key pem", certPEM: certPEM, keyPEM: []byte("not a pem"), wantErr: "failed to find any PEM data"},
+		{name: "mismatched cert and key", certPEM: certPEM, keyPEM: otherKeyPEM, wantErr: "private key does not match"},
+		{name: "invalid ca pem", caPEM: []byte("not a pem"), wantErr: "no valid PEM certificates found"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, err := NewClientTLSConfigFromMaterial(test.certPEM, test.keyPEM, test.caPEM, "localhost", test.useSystemCa)
+			require.ErrorContains(t, err, test.wantErr)
+			require.Nil(t, cfg, "do not return a partially configured TLS client")
+		})
+	}
+}
+
+func TestNewClientTLSConfigFromMaterialHandshake(t *testing.T) {
+	serverCert, serverCertPEM, _ := newSelfSignedCertWithKey(t, "localhost")
+	_, clientCertPEM, clientKeyPEM := newSelfSignedCertWithKey(t, "client")
+
+	serverPool := x509.NewCertPool()
+	require.True(t, serverPool.AppendCertsFromPEM(clientCertPEM))
+
+	// Force TLS 1.2 so a rejected client certificate surfaces synchronously on
+	// the client handshake (TLS 1.3 delivers the rejection asynchronously).
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    serverPool,
+		MaxVersion:   tls.VersionTLS12,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = c.(*tls.Conn).Handshake()
+			}(conn)
+		}
+	}()
+
+	dial := func(certPEM, keyPEM, caPEM []byte) (*tls.Conn, error) {
+		cfg, err := NewClientTLSConfigFromMaterial(certPEM, keyPEM, caPEM, "localhost", false)
+		require.NoError(t, err)
+		cfg.MaxVersion = tls.VersionTLS12
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), cfg)
+		if conn == nil {
+			return nil, err
+		}
+		return conn, err
+	}
+
+	// Full memory mTLS: trust the server CA and present the client certificate,
+	// both sourced from memory.
+	conn, err := dial(clientCertPEM, clientKeyPEM, serverCertPEM)
+	require.NoError(t, err)
+	require.True(t, conn.ConnectionState().HandshakeComplete)
+	_ = conn.Close()
+
+	// A client certificate the server does not trust fails the handshake.
+	_, badCertPEM, badKeyPEM := newSelfSignedCertWithKey(t, "bad-client")
+	conn, err = dial(badCertPEM, badKeyPEM, serverCertPEM)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.Error(t, err)
+
+	// A CA that does not sign the server certificate fails verification.
+	_, wrongCAPEM, _ := newSelfSignedCertWithKey(t, "wrong-ca")
+	conn, err = dial(clientCertPEM, clientKeyPEM, wrongCAPEM)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	var verificationErr *tls.CertificateVerificationError
+	require.ErrorAs(t, err, &verificationErr)
+}
+
+func TestNewClientTLSConfigFromMaterialExpiredCertificate(t *testing.T) {
+	// An expired certificate still parses: validity is enforced by crypto/tls
+	// during the handshake, matching the file-based path's behavior.
+	serverCert, serverCertPEM, _ := newCertMaterial(t, "localhost", time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	cfg, err := NewClientTLSConfigFromMaterial(nil, nil, serverCertPEM, "localhost", false)
+	require.NoError(t, err)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = c.(*tls.Conn).Handshake()
+			}(conn)
+		}
+	}()
+
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), cfg)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	var verificationErr *tls.CertificateVerificationError
+	require.ErrorAs(t, err, &verificationErr)
+}

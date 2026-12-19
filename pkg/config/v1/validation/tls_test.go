@@ -144,3 +144,46 @@ func TestSystemCAUnsupportedLocations(t *testing.T) {
 		}
 	}
 }
+
+func TestTLSMaterialMutualExclusion(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		material      *v1.TLSMaterial
+		certFile      string
+		keyFile       string
+		trustedCAFile string
+		wantErr       bool
+	}{
+		{name: "material only", material: &v1.TLSMaterial{TrustedCA: []byte("ca")}},
+		{name: "material and certFile", material: &v1.TLSMaterial{TrustedCA: []byte("ca")}, certFile: "c.pem", wantErr: true},
+		{name: "material and keyFile", material: &v1.TLSMaterial{TrustedCA: []byte("ca")}, keyFile: "k.pem", wantErr: true},
+		{name: "material and trustedCaFile", material: &v1.TLSMaterial{Certificate: []byte("c")}, trustedCAFile: "ca.pem", wantErr: true},
+		{name: "file only", certFile: "c.pem", keyFile: "k.pem"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &v1.ClientCommonConfig{}
+			cfg.Transport.TLS.Material = test.material
+			cfg.Transport.TLS.CertFile = test.certFile
+			cfg.Transport.TLS.KeyFile = test.keyFile
+			cfg.Transport.TLS.TrustedCaFile = test.trustedCAFile
+			require.NoError(t, cfg.Complete())
+			warnings, err := NewConfigValidator(nil).ValidateClientCommonConfig(cfg)
+			require.NoError(t, warnings)
+			if test.wantErr {
+				require.ErrorContains(t, err, "mutually exclusive")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestDisabledTLSMaterialWarning(t *testing.T) {
+	cfg := &v1.ClientCommonConfig{}
+	cfg.Transport.TLS.Enable = new(false)
+	cfg.Transport.TLS.Material = &v1.TLSMaterial{TrustedCA: []byte("ca")}
+	require.NoError(t, cfg.Complete())
+	warnings, err := NewConfigValidator(nil).ValidateClientCommonConfig(cfg)
+	require.NoError(t, err)
+	require.ErrorContains(t, warnings, "transport.tls.material is invalid when transport.tls.enable is false")
+}

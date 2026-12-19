@@ -17,6 +17,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -84,6 +85,13 @@ type defaultConnectorImpl struct {
 	muxSession *fmux.Session
 	quicConn   *quic.Conn
 	closeOnce  sync.Once
+
+	// materialTLS is built once from cfg.Transport.TLS.Material and reused for
+	// every connection in this connector's lifetime (control + work connections).
+	// Memory material is immutable and owned by the caller, so it is parsed once.
+	materialTLSOnce sync.Once
+	materialTLSCfg  *tls.Config
+	materialTLSErr  error
 }
 
 func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
@@ -91,6 +99,38 @@ func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
 		ctx: ctx,
 		cfg: cfg,
 	}
+}
+
+// clientTLSConfig builds the client TLS configuration, preferring in-memory
+// material when it is set and otherwise using the file-based paths. Memory
+// material is parsed once and cached for the connector's lifetime; file material
+// is re-read on each call so a rotated file is picked up on reconnect.
+func (c *defaultConnectorImpl) clientTLSConfig(sn string) (*tls.Config, error) {
+	tlsCfg := &c.cfg.Transport.TLS
+	if tlsCfg.Material == nil {
+		return transport.NewClientTLSConfigWithSystemCA(
+			tlsCfg.CertFile,
+			tlsCfg.KeyFile,
+			tlsCfg.TrustedCaFile,
+			sn,
+			tlsCfg.UseSystemCa)
+	}
+
+	// Memory mode: file and memory sources are mutually exclusive. Reject the
+	// ambiguous configuration rather than silently preferring one source.
+	if tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" || tlsCfg.TrustedCaFile != "" {
+		return nil, fmt.Errorf("tls.material is mutually exclusive with tls.certFile/tls.keyFile/tls.trustedCaFile")
+	}
+
+	c.materialTLSOnce.Do(func() {
+		c.materialTLSCfg, c.materialTLSErr = transport.NewClientTLSConfigFromMaterial(
+			tlsCfg.Material.Certificate,
+			tlsCfg.Material.PrivateKey,
+			tlsCfg.Material.TrustedCA,
+			sn,
+			tlsCfg.UseSystemCa)
+	})
+	return c.materialTLSCfg, c.materialTLSErr
 }
 
 // Open opens an underlying connection to the server.
@@ -109,12 +149,7 @@ func (c *defaultConnectorImpl) Open() error {
 			sn = c.cfg.ServerAddr
 		}
 		if lo.FromPtr(c.cfg.Transport.TLS.Enable) {
-			tlsConfig, err = transport.NewClientTLSConfigWithSystemCA(
-				c.cfg.Transport.TLS.CertFile,
-				c.cfg.Transport.TLS.KeyFile,
-				c.cfg.Transport.TLS.TrustedCaFile,
-				sn,
-				c.cfg.Transport.TLS.UseSystemCa)
+			tlsConfig, err = c.clientTLSConfig(sn)
 		} else {
 			tlsConfig, err = transport.NewClientTLSConfig("", "", "", sn)
 		}
@@ -195,12 +230,7 @@ func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 			sn = c.cfg.ServerAddr
 		}
 
-		tlsConfig, err = transport.NewClientTLSConfigWithSystemCA(
-			c.cfg.Transport.TLS.CertFile,
-			c.cfg.Transport.TLS.KeyFile,
-			c.cfg.Transport.TLS.TrustedCaFile,
-			sn,
-			c.cfg.Transport.TLS.UseSystemCa)
+		tlsConfig, err = c.clientTLSConfig(sn)
 		if err != nil {
 			xl.Warnf("fail to build tls configuration, err: %v", err)
 			return nil, err

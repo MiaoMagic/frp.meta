@@ -44,6 +44,12 @@ type entry struct {
 	lastSeen    time.Time
 }
 
+// failClosedLockout is returned by RecordFailure when the tracker is at
+// capacity and the new source cannot be tracked without evicting an active
+// lockout record. It is a positive duration so callers treat the attempt as
+// blocked, while never discarding an existing lockout.
+const failClosedLockout = time.Minute
+
 // New returns a Tracker. cfg.Thresholds is copied and sorted.
 func New(cfg Config) *Tracker {
 	thresholds := append([]Threshold(nil), cfg.Thresholds...)
@@ -64,29 +70,33 @@ func New(cfg Config) *Tracker {
 }
 
 // RecordFailure records a failure for the given kind/key and returns the lockout
-// duration that is now in effect (0 if the key is not locked).
+// duration that is now in effect (0 if the key is not locked). When the tracker
+// is full of active lockout records, a new source is fail-closed: the failure is
+// not stored and a positive failClosedLockout is returned so the caller rejects
+// the attempt rather than evicting a live lockout.
 func (t *Tracker) RecordFailure(kind, key string) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	now := t.now()
-	e := t.getLocked(kind, key, now)
-	if e == nil {
-		e = &entry{lastSeen: now}
-		t.setLocked(kind, key, e)
-	}
-	e.lastSeen = now
-	e.failures = append(e.failures, now)
-	e.failures = prune(e.failures, now.Add(-t.window))
+	id := kind + "\x00" + key
 
-	lockFor := t.lockoutFor(len(e.failures))
-	if lockFor > 0 {
-		e.lockedUntil = now.Add(lockFor)
-	} else {
-		e.lockedUntil = time.Time{}
+	if e, ok := t.entries[id]; ok {
+		e.lastSeen = now
+		e.failures = append(e.failures, now)
+		e.failures = prune(e.failures, now.Add(-t.window))
+		return t.setLockout(e, now)
 	}
-	t.evictLocked()
-	return lockFor
+
+	// New key: make room without evicting any active lockout record.
+	if len(t.entries) >= t.maxEntries && !t.makeRoomLocked(now) {
+		return failClosedLockout
+	}
+
+	e := &entry{lastSeen: now, failures: []time.Time{now}}
+	e.failures = prune(e.failures, now.Add(-t.window))
+	t.entries[id] = e
+	return t.setLockout(e, now)
 }
 
 // Locked reports whether kind/key is currently locked.
@@ -101,7 +111,7 @@ func (t *Tracker) LockRemaining(kind, key string) time.Duration {
 	defer t.mu.Unlock()
 
 	now := t.now()
-	e := t.getLocked(kind, key, now)
+	e := t.entries[kind+"\x00"+key]
 	if e == nil || e.lockedUntil.IsZero() {
 		return 0
 	}
@@ -139,40 +149,73 @@ func (t *Tracker) lockoutFor(failures int) time.Duration {
 	return lock
 }
 
-func (t *Tracker) getLocked(kind, key string, now time.Time) *entry {
-	return t.entries[kind+"\x00"+key]
+// setLockout computes and stores the lockout for an entry's current failure
+// count and returns the duration now in effect.
+func (t *Tracker) setLockout(e *entry, now time.Time) time.Duration {
+	lockFor := t.lockoutFor(len(e.failures))
+	if lockFor > 0 {
+		e.lockedUntil = now.Add(lockFor)
+	} else {
+		e.lockedUntil = time.Time{}
+	}
+	return lockFor
 }
 
-func (t *Tracker) setLocked(kind, key string, e *entry) {
-	t.entries[kind+"\x00"+key] = e
+// makeRoomLocked frees space for a new entry following the eviction priority:
+//  1. expired entries (stale and not blocking);
+//  2. non-blocked entries, oldest first;
+//  3. reject (return false) when only active lockout records remain.
+//
+// It never evicts an entry with an active lockout. Caller must hold t.mu.
+func (t *Tracker) makeRoomLocked(now time.Time) bool {
+	// 1. Expired entries.
+	for id, e := range t.entries {
+		if !t.isBlockedLocked(e, now) && t.isStaleLocked(e, now) {
+			delete(t.entries, id)
+		}
+	}
+	if len(t.entries) < t.maxEntries {
+		return true
+	}
+
+	// 2. Non-blocked entries, oldest first.
+	for len(t.entries) >= t.maxEntries {
+		oldestID, ok := t.oldestNonBlockedLocked(now)
+		if !ok {
+			// 3. Only active lockout records remain; fail closed.
+			return false
+		}
+		delete(t.entries, oldestID)
+	}
+	return true
 }
 
-// evictLocked keeps memory bounded. Caller must hold t.mu.
-func (t *Tracker) evictLocked() {
-	if len(t.entries) <= t.maxEntries {
-		return
-	}
-	now := t.now()
-	// First drop expired lockouts and stale entries.
-	for k, e := range t.entries {
-		if !e.lockedUntil.IsZero() && now.After(e.lockedUntil) {
-			delete(t.entries, k)
+// isBlockedLocked reports whether an entry currently has an active lockout.
+func (t *Tracker) isBlockedLocked(e *entry, now time.Time) bool {
+	return !e.lockedUntil.IsZero() && now.Before(e.lockedUntil)
+}
+
+// isStaleLocked reports whether an entry has no recent activity and can be
+// dropped as expired.
+func (t *Tracker) isStaleLocked(e *entry, now time.Time) bool {
+	return now.Sub(e.lastSeen) >= t.window
+}
+
+// oldestNonBlockedLocked returns the key of the non-blocked entry with the
+// oldest lastSeen time, or ok=false when no non-blocked entry exists.
+func (t *Tracker) oldestNonBlockedLocked(now time.Time) (string, bool) {
+	var oldestID string
+	var oldest time.Time
+	for id, e := range t.entries {
+		if t.isBlockedLocked(e, now) {
+			continue
+		}
+		if oldestID == "" || e.lastSeen.Before(oldest) {
+			oldest = e.lastSeen
+			oldestID = id
 		}
 	}
-	for len(t.entries) > t.maxEntries {
-		var oldestKey string
-		var oldest time.Time
-		for k, e := range t.entries {
-			if oldest.IsZero() || e.lastSeen.Before(oldest) {
-				oldest = e.lastSeen
-				oldestKey = k
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(t.entries, oldestKey)
-	}
+	return oldestID, oldestID != ""
 }
 
 // prune removes timestamps older than cutoff, preserving order.

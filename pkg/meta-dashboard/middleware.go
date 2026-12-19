@@ -48,10 +48,20 @@ func (d *Dashboard) Wrap(next http.Handler) http.Handler {
 			for _, f := range findings {
 				d.events.record(SecurityEvent{Type: EventWAFDetection, ClientIP: clientIP, Detail: f.Rule + ": " + f.Message})
 			}
-			if d.waf.Mode() == metawaf.ModeProtect && hasHighSeverity(findings) {
-				d.events.record(SecurityEvent{Type: EventWAFBlock, ClientIP: clientIP, Detail: "request blocked by waf"})
-				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-				return
+			if d.waf.Mode() == metawaf.ModeProtect {
+				// Oversized bodies are rejected explicitly with 413 and the
+				// remaining body is drained (not handed to the dashboard).
+				if metawaf.HasFinding(findings, metawaf.RuleOversizedRequest) {
+					d.events.record(SecurityEvent{Type: EventWAFBlock, ClientIP: clientIP, Detail: "request body too large"})
+					metawaf.DrainBody(r)
+					http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					return
+				}
+				if hasHighSeverity(findings) {
+					d.events.record(SecurityEvent{Type: EventWAFBlock, ClientIP: clientIP, Detail: "request blocked by waf"})
+					http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+					return
+				}
 			}
 		}
 

@@ -43,6 +43,37 @@ type Finding struct {
 // DefaultMaxBodyBytes is the default request body inspection/forwarding limit.
 const DefaultMaxBodyBytes = 1 << 20 // 1 MiB
 
+// RuleOversizedRequest is the finding rule used when a request body exceeds the
+// configured inspection limit. In protect mode it maps to HTTP 413, not 403.
+const RuleOversizedRequest = "oversized_request"
+
+// drainMaxBytes is the maximum number of body bytes drained when rejecting a
+// request. It matches net/http's own post-handler drain bound so the connection
+// can be reused for small remainders while oversized remainders are closed.
+const drainMaxBytes int64 = 256 << 10
+
+// HasFinding reports whether findings contains a finding with the given rule.
+func HasFinding(findings []Finding, rule string) bool {
+	for _, f := range findings {
+		if f.Rule == rule {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainBody discards up to drainMaxBytes of the remaining request body and then
+// closes it. It is used when rejecting an oversized request so the connection
+// can be reused without buffering the whole body. It never buffers more than a
+// fixed amount: a larger remainder causes the body to be closed instead.
+func DrainBody(r *http.Request) {
+	if r.Body == nil {
+		return
+	}
+	defer r.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, drainMaxBytes))
+}
+
 var (
 	sqlInjectionPattern = regexp.MustCompile(`(?i)(union\s+select|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|\bor\s+1=1\b|\band\s+1=1\b|--\s|\/\*|\bxp_cmdshell\b)`)
 	xssPattern          = regexp.MustCompile(`(?i)(<script|javascript:|onerror\s*=|onload\s*=|onmouseover\s*=|</?svg\s+onload)`)
@@ -72,25 +103,16 @@ func (e *Engine) Mode() Mode {
 	return e.mode
 }
 
-// Inspect runs all rules and returns the findings. It never mutates the request
-// beyond consuming the body once into a bounded copy (the original Body is
-// restored via GetBody semantics when possible). The caller decides whether to
-// block based on mode.
+// Inspect runs all rules and returns the findings. It is non-invasive with
+// respect to the request body: the body is read as a bounded prefix for rule
+// matching and then restored byte-for-byte via io.MultiReader, preserving the
+// original Content-Length and the original (untruncated) remainder for
+// downstream handlers.
 func (e *Engine) Inspect(r *http.Request) []Finding {
 	var findings []Finding
 
 	if e.mode == ModeDisabled {
 		return findings
-	}
-
-	// Oversized request.
-	if r.ContentLength > e.maxBodyBytes {
-		findings = append(findings, Finding{
-			Rule:     "oversized_request",
-			Severity: SeverityHigh,
-			Field:    "content-length",
-			Message:  "request body exceeds configured limit",
-		})
 	}
 
 	// Path traversal.
@@ -122,9 +144,18 @@ func (e *Engine) Inspect(r *http.Request) []Finding {
 	}
 
 	// Query and body content checks. Query values are decoded so that
-	// percent-encoded attack payloads are inspected after decoding.
+	// percent-encoded attack payloads are inspected after decoding. The body is
+	// read as a bounded prefix and always restored for downstream handlers.
 	query := decodedQuery(r)
-	body := readBoundedBody(r, e.maxBodyBytes)
+	body, oversized := e.inspectBody(r)
+	if oversized {
+		findings = append(findings, Finding{
+			Rule:     RuleOversizedRequest,
+			Severity: SeverityHigh,
+			Field:    "body",
+			Message:  "request body exceeds configured limit",
+		})
+	}
 	payloads := []struct {
 		name  string
 		value string
@@ -195,21 +226,32 @@ func hasPathTraversal(path string) bool {
 	return false
 }
 
-// readBoundedBody reads up to limit bytes from the request body and restores it
-// so downstream handlers can still read the full (bounded) body.
-func readBoundedBody(r *http.Request, limit int64) string {
+// inspectBody reads at most maxBodyBytes+1 bytes of the request body to both
+// inspect a bounded prefix and detect whether the body exceeds the limit. It
+// restores the complete original byte stream (the consumed prefix followed by
+// the untouched remainder) so downstream handlers observe the exact original
+// body. Content-Length is never rewritten and GetBody is left untouched.
+//
+// The returned string is the bounded prefix used for rule matching; oversized
+// reports whether the body actually exceeds maxBodyBytes (never inferred from
+// Content-Length alone, which may be -1 for chunked requests or inaccurate).
+func (e *Engine) inspectBody(r *http.Request) (body string, oversized bool) {
 	if r.Body == nil {
-		return ""
+		return "", false
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, limit))
-	if err != nil {
-		return ""
+
+	limit := e.maxBodyBytes
+	buf := make([]byte, int(limit)+1)
+	n, _ := io.ReadFull(r.Body, buf)
+
+	// Restore the full byte stream before returning. The read error, if any, is
+	// preserved in the remainder and surfaced to downstream consumers.
+	if n > 0 {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf[:n]), r.Body))
 	}
-	// Restore the body for downstream handlers (login API, dashboard API).
-	r.Body = io.NopCloser(bytes.NewReader(data))
-	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(data)), nil
+
+	if int64(n) > limit {
+		return string(buf[:limit]), true
 	}
-	r.ContentLength = int64(len(data))
-	return string(data)
+	return string(buf[:n]), false
 }

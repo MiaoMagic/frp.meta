@@ -2,6 +2,7 @@ package metadashboard
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -286,6 +287,60 @@ func TestWAFProtectBlocks(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected WAF block, got %d", rec.Code)
+	}
+}
+
+func TestWAFProtectOversizedReturns413(t *testing.T) {
+	cfg := webConfig()
+	cfg.WAF = WAFConfig{Mode: "protect", MaxBodyBytes: 1024}
+	d := newTestDashboard(t, cfg)
+
+	var reached bool
+	handler := d.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/proxies", strings.NewReader(strings.Repeat("a", 2048)))
+	req.Header.Set("User-Agent", "curl/8.0")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
+	}
+	if reached {
+		t.Fatal("oversized request must not reach the original dashboard handler")
+	}
+}
+
+func TestWAFMonitorOversizedDoesNotBlock(t *testing.T) {
+	cfg := webConfig()
+	cfg.WAF = WAFConfig{Mode: "monitor", MaxBodyBytes: 1024}
+	d := newTestDashboard(t, cfg)
+
+	cookie := sessionCookie(doLogin(t, d, "admin", "correct-password"))
+
+	var reached bool
+	handler := d.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		// Downstream must observe the complete, untruncated body.
+		body, _ := io.ReadAll(r.Body)
+		if len(body) != 2048 {
+			t.Errorf("monitor mode truncated body: got %d bytes, want 2048", len(body))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/proxies", strings.NewReader(strings.Repeat("a", 2048)))
+	req.AddCookie(cookie)
+	req.Header.Set("User-Agent", "curl/8.0")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected monitor mode to pass oversized body, got %d", rec.Code)
+	}
+	if !reached {
+		t.Fatal("monitor mode must reach the original dashboard handler")
 	}
 }
 

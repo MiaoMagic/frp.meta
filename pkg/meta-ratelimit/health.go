@@ -2,10 +2,10 @@ package metaratelimit
 
 import (
 	"errors"
-	"time"
 )
 
-// BanStoreHealth describes the trustworthiness of the persistent ban store.
+// BanStoreHealth describes the trustworthiness of the persistent ban store. It
+// is the single source of truth for whether dashboard login is allowed.
 type BanStoreHealth uint8
 
 const (
@@ -14,7 +14,7 @@ const (
 	BanStoreHealthy BanStoreHealth = iota
 	// BanStoreDegraded means persistence is temporarily unavailable (for
 	// example a write or fsync failure), but the in-memory rejection state is
-	// still valid.
+	// still valid. Dashboard login stays rejected until the store recovers.
 	BanStoreDegraded
 	// BanStoreRecoveryRequired means the persisted data cannot be trusted to
 	// recover; an explicit local administrator recovery is required.
@@ -34,27 +34,12 @@ func (h BanStoreHealth) String() string {
 	}
 }
 
-// FailClosedState is the global, bounded login-rejection state activated when
-// the ban store cannot persist fail-closed bans. It is independent of the
-// request source IP and always carries an expiry.
-type FailClosedState struct {
-	Active    bool
-	Since     time.Time
-	ExpiresAt time.Time
-	Reason    string
-}
-
-// Expired reports whether the state has expired at now.
-func (f *FailClosedState) Expired(now time.Time) bool {
-	return f == nil || !f.Active || !now.Before(f.ExpiresAt)
-}
-
 // Durability reports the outcome of a persistence write.
 type Durability uint8
 
 const (
 	// DurabilityCommitted means the file was written, fsynced, renamed, and the
-	// directory fsync succeeded.
+	// directory fsync succeeded (or is not applicable on the platform).
 	DurabilityCommitted Durability = iota
 	// DurabilityUnconfirmed means the rename completed but the directory fsync
 	// failed, so the rename is not guaranteed durable across a power loss.

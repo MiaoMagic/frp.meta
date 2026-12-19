@@ -191,15 +191,6 @@ func (t *Tracker) BanStoreError() error {
 	return nil
 }
 
-// LoginGate reports whether dashboard login should be rejected because the
-// persistent ban store is degraded or awaiting recovery.
-func (t *Tracker) LoginGate(now time.Time) (bool, time.Time, string) {
-	if t.banStore == nil {
-		return false, time.Time{}, ""
-	}
-	return t.banStore.LoginGate(now)
-}
-
 func (t *Tracker) lockoutFor(failures int) time.Duration {
 	var lock time.Duration
 	for _, th := range t.thresholds {

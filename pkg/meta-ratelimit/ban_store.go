@@ -14,12 +14,11 @@ import (
 const (
 	banFileName = "ban.dat"
 	keyFileName = "ban.key"
-	// defaultFlushInterval bounds how often the store writes ban.dat. Rapid
-	// fail-closed events are coalesced into at most one write per interval.
+	// defaultFlushInterval is the minimum interval between coalesced writes
+	// when the store is healthy, and the starting retry interval when degraded.
 	defaultFlushInterval = time.Second
-	// defaultGlobalFailClosedDuration bounds the global login-rejection state
-	// activated when persistence is degraded.
-	defaultGlobalFailClosedDuration = 15 * time.Minute
+	// defaultMaxRetryInterval caps the recovery worker's exponential backoff.
+	defaultMaxRetryInterval = 30 * time.Second
 )
 
 // BanStore persists fail-closed bans to a versioned, checksummed, HMAC'd file
@@ -33,11 +32,10 @@ type BanStore struct {
 	bans          map[string]Ban // key: reason + "\x00" + source
 	maxRecords    int
 	flushInterval time.Duration
+	maxRetry      time.Duration
 	now           func() time.Time
 
-	health                   BanStoreHealth
-	failClosed               *FailClosedState
-	globalFailClosedDuration time.Duration
+	health BanStoreHealth
 
 	dirty   bool
 	lastErr error
@@ -49,8 +47,8 @@ type BanStore struct {
 
 // OpenBanStore opens (or initializes) a persistent ban store in dir. It creates
 // the directory (0700) and the HMAC key file (0600) if absent, loads and
-// verifies ban.dat, removes stale temporary files, and starts the write
-// coalescer. Corruption of the key or ban.dat puts the store into
+// verifies ban.dat, removes stale temporary files, and starts the background
+// write/recovery worker. Corruption of the key or ban.dat puts the store into
 // BanStoreRecoveryRequired rather than failing startup. Callers must eventually
 // call Close.
 func OpenBanStore(dir string) (*BanStore, error) {
@@ -65,15 +63,15 @@ func OpenBanStore(dir string) (*BanStore, error) {
 	}
 
 	s := &BanStore{
-		dir:                      dir,
-		bans:                     make(map[string]Ban),
-		maxRecords:               banMaxRecords,
-		flushInterval:            defaultFlushInterval,
-		now:                      time.Now,
-		health:                   BanStoreHealthy,
-		globalFailClosedDuration: defaultGlobalFailClosedDuration,
-		closeCh:                  make(chan struct{}),
-		doneCh:                   make(chan struct{}),
+		dir:           dir,
+		bans:          make(map[string]Ban),
+		maxRecords:    banMaxRecords,
+		flushInterval: defaultFlushInterval,
+		maxRetry:      defaultMaxRetryInterval,
+		now:           time.Now,
+		health:        BanStoreHealthy,
+		closeCh:       make(chan struct{}),
+		doneCh:        make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -90,13 +88,13 @@ func OpenBanStore(dir string) (*BanStore, error) {
 	return s, nil
 }
 
-// SetGlobalFailClosedDuration overrides the global fail-closed duration (for
-// tests and deployments that want a different bound).
-func (s *BanStore) SetGlobalFailClosedDuration(d time.Duration) {
+// SetRetryInterval overrides the recovery worker's base interval (for tests).
+func (s *BanStore) SetRetryInterval(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if d > 0 {
-		s.globalFailClosedDuration = d
+		s.flushInterval = d
+		s.maxRetry = d
 	}
 }
 
@@ -107,7 +105,7 @@ func (s *BanStore) initKeyLocked() {
 	keyPath := filepath.Join(s.dir, keyFileName)
 	banPath := filepath.Join(s.dir, banFileName)
 
-	key, err := os.ReadFile(keyPath)
+	key, err := readFileFn(keyPath)
 	switch {
 	case err == nil:
 		if len(key) != 32 {
@@ -116,7 +114,7 @@ func (s *BanStore) initKeyLocked() {
 		}
 		s.key = key
 	case errors.Is(err, os.ErrNotExist):
-		if _, statErr := os.Stat(banPath); statErr == nil {
+		if _, statErr := statFileFn(banPath); statErr == nil {
 			s.markRecoveryRequiredLocked("ban key is missing but ban.dat exists; refusing to regenerate")
 			return
 		}
@@ -157,7 +155,7 @@ func writeKeyFile(path string, key []byte) error {
 // any record. Caller holds s.mu.
 func (s *BanStore) loadLocked() error {
 	banPath := filepath.Join(s.dir, banFileName)
-	info, err := os.Stat(banPath)
+	info, err := statFileFn(banPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -169,7 +167,7 @@ func (s *BanStore) loadLocked() error {
 		return errOversizedFile
 	}
 
-	data, err := os.ReadFile(banPath)
+	data, err := readFileFn(banPath)
 	if err != nil {
 		return err
 	}
@@ -216,7 +214,7 @@ func (s *BanStore) cleanupTempFiles() {
 // later-expiring ban wins). The ban is always added to memory for this-process
 // enforcement; when the store is not healthy, a non-nil error is returned so
 // persistence failure is never reported as success. The write itself is
-// coalesced by the background flusher; use Flush or Close to force durability.
+// coalesced by the background worker; use Flush or Close to force durability.
 func (s *BanStore) RecordBan(b Ban) error {
 	if b.RecordType != RecordFailClosedBan {
 		err := errInvalidRecord
@@ -317,24 +315,21 @@ func (s *BanStore) Health() BanStoreHealth {
 	return s.health
 }
 
-// LoginGate reports whether the dashboard login endpoint should be rejected
-// because the security store is degraded or awaiting recovery. When blocked it
-// returns the expiry (zero for recovery-required, which has no auto-expiry) and
-// a reason.
-func (s *BanStore) LoginGate(now time.Time) (blocked bool, until time.Time, reason string) {
+// LoginGate reports whether the dashboard login endpoint should be rejected.
+// The health state is the single source of truth: only HEALTHY allows login.
+// Degraded and RecoveryRequired both reject until the store actually recovers;
+// there is no timer-based auto re-open. The reason is intentionally generic and
+// never leaks storage paths, HMAC state, or key material.
+func (s *BanStore) LoginGate() (blocked bool, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.health {
-	case BanStoreRecoveryRequired:
-		return true, time.Time{}, "ban store recovery required"
 	case BanStoreDegraded:
-		if s.failClosed != nil && !s.failClosed.Expired(now) {
-			return true, s.failClosed.ExpiresAt, s.failClosed.Reason
-		}
-		s.failClosed = nil
-		return false, time.Time{}, ""
+		return true, "ban store degraded"
+	case BanStoreRecoveryRequired:
+		return true, "ban store recovery required"
 	default:
-		return false, time.Time{}, ""
+		return false, ""
 	}
 }
 
@@ -380,7 +375,6 @@ func (s *BanStore) Recover(reason string) error {
 
 	s.bans = make(map[string]Ban)
 	s.health = BanStoreHealthy
-	s.failClosed = nil
 	s.dirty = true
 	if err := s.flushLocked(); err != nil {
 		return err
@@ -405,7 +399,9 @@ func (s *BanStore) LastError() error {
 }
 
 // flushLocked serializes and atomically writes ban.dat if dirty. It transitions
-// the health state based on the durability result. Caller holds s.mu.
+// the health state based on the durability result. On any failure the dirty flag
+// stays set so the recovery worker retries; a success returns to HEALTHY.
+// Caller holds s.mu.
 func (s *BanStore) flushLocked() error {
 	if s.health == BanStoreRecoveryRequired {
 		return errRecoveryRequired
@@ -426,21 +422,19 @@ func (s *BanStore) flushLocked() error {
 		return err
 	}
 
-	d, err := writeFileAtomic(s.dir, banFileName, data)
+	d, err := writeAtomic(s.dir, banFileName, data)
 	switch d {
 	case DurabilityCommitted:
 		s.dirty = false
 		s.lastErr = nil
 		if s.health == BanStoreDegraded {
 			s.health = BanStoreHealthy
-			s.failClosed = nil
 		}
 		return nil
 	case DurabilityUnconfirmed:
-		// The rename succeeded (data is on disk) but directory fsync failed;
-		// durability is unconfirmed. In-memory state stays correct and the
-		// store degrades; a later flush retries.
-		s.dirty = false
+		// The rename succeeded (data is on disk) but directory fsync failed.
+		// Keep dirty so the recovery worker re-attempts and re-validates the
+		// durability guarantee; in-memory state is never rolled back.
 		s.lastErr = err
 		s.markDegradedLocked(err.Error())
 		return err
@@ -451,8 +445,8 @@ func (s *BanStore) flushLocked() error {
 	}
 }
 
-// markDegradedLocked transitions the store to BanStoreDegraded and activates the
-// global fail-closed state (unless recovery is required, which is stickier).
+// markDegradedLocked transitions the store to BanStoreDegraded. It is
+// overridden by BanStoreRecoveryRequired, which is stickier.
 func (s *BanStore) markDegradedLocked(reason string) {
 	if s.health == BanStoreRecoveryRequired {
 		return
@@ -461,21 +455,11 @@ func (s *BanStore) markDegradedLocked(reason string) {
 		log.Printf("metaratelimit: ban store degraded: %s", reason)
 	}
 	s.health = BanStoreDegraded
-	if s.failClosed == nil || !s.failClosed.Active {
-		now := s.now()
-		s.failClosed = &FailClosedState{
-			Active:    true,
-			Since:     now,
-			ExpiresAt: now.Add(s.globalFailClosedDuration),
-			Reason:    reason,
-		}
-	}
 }
 
 // markRecoveryRequiredLocked transitions the store to BanStoreRecoveryRequired.
 func (s *BanStore) markRecoveryRequiredLocked(reason string) {
 	s.health = BanStoreRecoveryRequired
-	s.failClosed = nil
 	s.lastErr = errRecoveryRequired
 	log.Printf("metaratelimit: ban store recovery required: %s", reason)
 }
@@ -492,11 +476,16 @@ func (s *BanStore) currentHealthErrorLocked() error {
 	}
 }
 
-// flushLoop coalesces writes to at most one per flushInterval.
+// flushLoop is the bounded write/recovery worker. When healthy it coalesces
+// writes to at most one per flushInterval; when degraded it retries with
+// exponential backoff capped at maxRetry. It stops on Close.
 func (s *BanStore) flushLoop() {
 	defer close(s.doneCh)
-	t := time.NewTicker(s.flushInterval)
-	defer t.Stop()
+	s.mu.Lock()
+	interval := s.flushInterval
+	s.mu.Unlock()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.closeCh:
@@ -504,15 +493,36 @@ func (s *BanStore) flushLoop() {
 			_ = s.flushLocked()
 			s.mu.Unlock()
 			return
-		case <-t.C:
+		case <-timer.C:
 			s.mu.Lock()
-			_ = s.flushLocked()
+			err := s.flushLocked()
+			degraded := s.health == BanStoreDegraded
+			base := s.flushInterval
+			maxRetry := s.maxRetry
 			s.mu.Unlock()
+			if err != nil && degraded {
+				interval = nextBackoff(interval, maxRetry)
+			} else {
+				interval = base
+			}
+			timer.Reset(interval)
 		}
 	}
 }
 
-// Close flushes pending bans and stops the background flusher.
+// nextBackoff doubles the interval up to max.
+func nextBackoff(cur, max time.Duration) time.Duration {
+	if cur >= max {
+		return max
+	}
+	next := cur * 2
+	if next > max {
+		next = max
+	}
+	return next
+}
+
+// Close flushes pending bans and stops the background worker.
 func (s *BanStore) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
@@ -604,10 +614,16 @@ func syncDir(dir string) error {
 	return d.Close()
 }
 
-// dirSync is overridable in tests to simulate directory fsync failures.
-var dirSync = syncDir
-
 // chmodDir ensures the directory mode is 0700.
 func chmodDir(dir string, mode os.FileMode) error {
 	return os.Chmod(dir, mode)
 }
+
+// Injectable filesystem operations, overridden by tests for deterministic fault
+// injection without relying on real disk failures.
+var (
+	dirSync     = syncDir
+	writeAtomic = writeFileAtomic
+	readFileFn  = os.ReadFile
+	statFileFn  = os.Stat
+)

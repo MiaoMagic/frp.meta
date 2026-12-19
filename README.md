@@ -1,4 +1,52 @@
-# frp
+# frp.meta
+
+> **frp.meta** is an independently maintained, enhanced fork of the official
+> [FRP](https://github.com/fatedier/frp) project.
+>
+> It is **not** the official FRP project and is not affiliated with or endorsed by
+> the FRP authors. This repository keeps the complete upstream Git history and all
+> official tags, and adds an observability layer on top of the FRP runtime.
+
+**frp.meta — Enhanced FRP Runtime: Client State & Observability**
+
+| | |
+|---|---|
+| **Upstream** | https://github.com/fatedier/frp |
+| **Project** | Enhanced FRP Runtime — Client State & Observability |
+| **License** | Apache-2.0 (inherited from upstream FRP) |
+| **Baseline** | Official FRP [v0.72.1](https://github.com/fatedier/frp/releases/tag/v0.72.1) |
+
+## Enhancement Goals
+
+frp.meta focuses on FRPC runtime state and observability without modifying the FRP
+runtime, the protocol, or the default configuration. Planned areas include:
+
+- Client State
+- Authentication State
+- Proxy State
+- Work Connection State
+- Reconnect State
+- Connection Statistics
+- Structured Events
+- Snapshot API
+
+## Upstream Sync Policy
+
+- `master` mirrors the official FRP `master` (stable) branch.
+- `dev` mirrors the official FRP `dev` branch.
+- `develop` is frp.meta's own development mainline, created from the stable
+  baseline v0.72.1.
+- `master` and `dev` are used only for upstream sync; no feature development is
+  committed directly to them.
+- Upstream changes are fetched into `master`/`dev` and merged into `develop`
+  explicitly. `develop` is never force-pushed or overwritten.
+
+## License
+
+frp.meta inherits the [Apache License 2.0](./LICENSE) from the upstream FRP
+project. Original copyright and authorship of FRP remain with the FRP authors.
+
+---
 
 [![Build Status](https://circleci.com/gh/fatedier/frp.svg?style=shield)](https://circleci.com/gh/fatedier/frp)
 [![GitHub release](https://img.shields.io/github/tag/fatedier/frp.svg?label=release)](https://github.com/fatedier/frp/releases)

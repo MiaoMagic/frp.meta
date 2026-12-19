@@ -242,12 +242,13 @@ func (e *Engine) inspectBody(r *http.Request) (body string, oversized bool) {
 
 	limit := e.maxBodyBytes
 	buf := make([]byte, int(limit)+1)
-	n, readErr := io.ReadFull(r.Body, buf)
+	n, readErr := readBoundedPrefix(r.Body, buf)
 
 	// Restore the full byte stream before returning. The consumed prefix is
-	// replayed first. A one-shot read error (n>0 with a non-EOF error) is
-	// replayed exactly once so downstream observes it without duplication; the
-	// untouched remainder follows for any data the reader still provides.
+	// replayed first. A real read error (including one returned together with a
+	// full buffer) is replayed exactly once so downstream observes it without
+	// duplication; the untouched remainder follows for any data the reader
+	// still provides.
 	restored := []io.Reader{bytes.NewReader(buf[:n])}
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 		restored = append(restored, &oneShotError{err: readErr})
@@ -259,6 +260,29 @@ func (e *Engine) inspectBody(r *http.Request) (body string, oversized bool) {
 		return string(buf[:limit]), true
 	}
 	return string(buf[:n]), false
+}
+
+// readBoundedPrefix reads up to len(buf) bytes from r and preserves the
+// terminal error even when the buffer is exactly filled. io.ReadFull would
+// discard a same-call non-EOF error once n >= len(buf); this loop deliberately
+// keeps it. It returns:
+//
+//	(n, nil)   — buffer filled with no error (possibly more body remains)
+//	(n, io.EOF) — clean short body (EOF or the reader's own EOF)
+//	(n, err)   — a real terminal error, even when n == len(buf)
+func readBoundedPrefix(r io.Reader, buf []byte) (n int, err error) {
+	for n < len(buf) {
+		nn, e := r.Read(buf[n:])
+		n += nn
+		if e != nil {
+			return n, e
+		}
+		if nn == 0 {
+			// A Reader must not return (0, nil); avoid spinning forever.
+			return n, io.ErrNoProgress
+		}
+	}
+	return n, nil
 }
 
 // oneShotError yields a single error exactly once and then io.EOF. It is used

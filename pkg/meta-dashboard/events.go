@@ -13,6 +13,7 @@ type EventType string
 const (
 	EventLoginSuccess      EventType = "login_success"
 	EventLoginFailure      EventType = "login_failure"
+	EventLoginBlocked      EventType = "login_blocked"
 	EventAccountRisk       EventType = "account_risk"
 	EventIPRateLimit       EventType = "ip_rate_limit"
 	EventCaptchaFailure    EventType = "captcha_failure"

@@ -45,6 +45,7 @@ type Tracker struct {
 
 	banStore          *BanStore
 	failClosedLockout time.Duration
+	banStoreErr       error
 }
 
 type entry struct {
@@ -114,7 +115,12 @@ func (t *Tracker) RecordFailure(kind, key string) time.Duration {
 				CreatedAt:  now,
 				ExpiresAt:  now.Add(t.failClosedLockout),
 			}
-			_ = t.banStore.RecordBan(ban)
+			if err := t.banStore.RecordBan(ban); err != nil {
+				// Never ignore the error: surface it so the caller can observe
+				// that persistence is degraded. The ban store's own health state
+				// activates the global login gate.
+				t.banStoreErr = err
+			}
 		}
 		return t.failClosedLockout
 	}
@@ -170,14 +176,28 @@ func (t *Tracker) Count() int {
 	return len(t.entries)
 }
 
-// BanStoreError returns the most recent persistence error from the underlying
-// ban store, or nil. Persistence failures never silently pretend to have
-// succeeded.
+// BanStoreError returns the most recent persistence or health error from the
+// underlying ban store, or nil. Persistence failures never silently pretend to
+// have succeeded.
 func (t *Tracker) BanStoreError() error {
-	if t.banStore == nil {
-		return nil
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.banStoreErr != nil {
+		return t.banStoreErr
 	}
-	return t.banStore.LastError()
+	if t.banStore != nil {
+		return t.banStore.LastError()
+	}
+	return nil
+}
+
+// LoginGate reports whether dashboard login should be rejected because the
+// persistent ban store is degraded or awaiting recovery.
+func (t *Tracker) LoginGate(now time.Time) (bool, time.Time, string) {
+	if t.banStore == nil {
+		return false, time.Time{}, ""
+	}
+	return t.banStore.LoginGate(now)
 }
 
 func (t *Tracker) lockoutFor(failures int) time.Duration {

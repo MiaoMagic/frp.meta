@@ -68,7 +68,7 @@ func TestBanStoreExpiredSkippedOnLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeBans: %v", err)
 	}
-	if err := writeFileAtomic(dir, banFileName, data); err != nil {
+	if _, err := writeFileAtomic(dir, banFileName, data); err != nil {
 		t.Fatalf("writeFileAtomic: %v", err)
 	}
 
@@ -113,6 +113,9 @@ func TestBanStoreCorruptFilePreserved(t *testing.T) {
 	if got := s2.ActiveBans(time.Now()); len(got) != 0 {
 		t.Fatalf("corrupt file must not yield records, got %+v", got)
 	}
+	if s2.Health() != BanStoreRecoveryRequired {
+		t.Fatalf("expected recovery-required after corruption, got %v", s2.Health())
+	}
 	// Original file must be preserved, not silently deleted.
 	matches, _ := filepath.Glob(filepath.Join(dir, banFileName+".corrupt.*"))
 	if len(matches) == 0 {
@@ -138,8 +141,13 @@ func TestBanStoreMissingKeyWithData(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, keyFileName)); err != nil {
 		t.Fatalf("remove key: %v", err)
 	}
-	if _, err := OpenBanStore(dir); err == nil {
-		t.Fatal("expected error when key is missing but ban.dat exists")
+	s2, err := OpenBanStore(dir)
+	if err != nil {
+		t.Fatalf("OpenBanStore must not fail startup, got %v", err)
+	}
+	defer s2.Close()
+	if s2.Health() != BanStoreRecoveryRequired {
+		t.Fatalf("expected recovery-required when key is missing but ban.dat exists, got %v", s2.Health())
 	}
 }
 

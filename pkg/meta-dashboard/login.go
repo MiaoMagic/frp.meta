@@ -116,6 +116,15 @@ func (d *Dashboard) handleLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFrom(r)
 	w.Header().Set("Cache-Control", "no-store")
 
+	// Global security-storage gate: when the persistent ban store is degraded
+	// or awaiting recovery, all dashboard logins are rejected (bounded and
+	// independent of the request source IP).
+	if blocked, _, reason := d.loginGate(time.Now()); blocked {
+		d.events.record(SecurityEvent{Type: EventLoginBlocked, ClientIP: clientIP, Detail: reason})
+		writeJSON(w, http.StatusServiceUnavailable, loginResponse{Code: http.StatusServiceUnavailable, Msg: "service temporarily unavailable"})
+		return
+	}
+
 	// Progressive IP lockout is checked before any expensive work.
 	if remaining := d.loginTracker.LockRemaining("ip", clientIP); remaining > 0 {
 		d.events.record(SecurityEvent{Type: EventIPRateLimit, ClientIP: clientIP, Detail: "login IP locked"})
@@ -244,4 +253,13 @@ func (d *Dashboard) maxBodyBytes() int64 {
 		return d.cfg.WAF.MaxBodyBytes
 	}
 	return metawaf.DefaultMaxBodyBytes
+}
+
+// loginGate reports whether the dashboard login endpoint should be rejected
+// because the persistent ban store is degraded or awaiting recovery.
+func (d *Dashboard) loginGate(now time.Time) (bool, time.Time, string) {
+	if d.banStore == nil {
+		return false, time.Time{}, ""
+	}
+	return d.banStore.LoginGate(now)
 }

@@ -216,17 +216,27 @@ func TestWorkConnLifecycleAndMetrics(t *testing.T) {
 		t.Fatal("empty id")
 	}
 
+	// Registered only -> pending, not active.
 	m := r.Metrics()
-	if m.ActiveConnections != 1 || m.TotalConnections != 1 {
-		t.Fatalf("active/total = %d/%d", m.ActiveConnections, m.TotalConnections)
+	if m.PendingConnections != 1 || m.ActiveConnections != 0 || m.TotalConnections != 0 {
+		t.Fatalf("pending/active/total = %d/%d/%d", m.PendingConnections, m.ActiveConnections, m.TotalConnections)
 	}
 
 	wc.SetProxyName("web")
 	if !wc.SetState(WorkConnConnecting, ErrNone, nil) {
 		t.Fatal("connecting rejected")
 	}
+	m = r.Metrics()
+	if m.PendingConnections != 0 || m.ConnectingConnections != 1 || m.ActiveConnections != 0 {
+		t.Fatalf("pending/connecting/active = %d/%d/%d", m.PendingConnections, m.ConnectingConnections, m.ActiveConnections)
+	}
+
 	if !wc.SetState(WorkConnEstablished, ErrNone, nil) {
 		t.Fatal("established rejected")
+	}
+	m = r.Metrics()
+	if m.ConnectingConnections != 0 || m.ActiveConnections != 1 || m.TotalConnections != 1 {
+		t.Fatalf("connecting/active/total = %d/%d/%d", m.ConnectingConnections, m.ActiveConnections, m.TotalConnections)
 	}
 
 	// Simulate data transfer through the metered conn.
@@ -283,6 +293,12 @@ func TestWorkConnFailedNotDoubleCounted(t *testing.T) {
 	}
 	if m.ActiveConnections != 0 {
 		t.Fatalf("active = %d", m.ActiveConnections)
+	}
+	if m.PendingConnections != 0 || m.ConnectingConnections != 0 {
+		t.Fatalf("pending/connecting = %d/%d", m.PendingConnections, m.ConnectingConnections)
+	}
+	if m.TotalConnections != 0 {
+		t.Fatalf("total = %d", m.TotalConnections)
 	}
 }
 
@@ -363,18 +379,19 @@ func waitForEvents(t *testing.T, o *collectObserver, n int) []StateEvent {
 func TestObserverCloseStopsDelivery(t *testing.T) {
 	r := NewRegistry("c")
 	obs := &collectObserver{}
-	sub := r.SubscribeWithBuffer(obs, 64).(*subscriber)
+	sub := r.SubscribeWithBuffer(obs, 64)
 	if r.SubscriberCount() != 1 {
 		t.Fatalf("subscribers = %d", r.SubscriberCount())
 	}
 	sub.Close()
+	sub.Wait()
 	if r.SubscriberCount() != 0 {
 		t.Fatalf("subscribers after close = %d", r.SubscriberCount())
 	}
 	before := len(obs.snapshot())
 	// Publishing after close must not deliver.
 	r.SetClientState(ClientStarting)
-	time.Sleep(50 * time.Millisecond)
+	sub.Wait()
 	if after := len(obs.snapshot()); after != before {
 		t.Fatalf("events delivered after close: %d -> %d", before, after)
 	}

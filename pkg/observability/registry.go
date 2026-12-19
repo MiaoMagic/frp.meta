@@ -42,7 +42,6 @@ type Registry struct {
 	clientID string
 
 	clientState *StateMachine[ClientState]
-	connected   atomic.Bool
 	runID       atomic.Value // string
 	lastConnAt  atomic.Int64
 	lastDiscAt  atomic.Int64
@@ -58,7 +57,6 @@ type Registry struct {
 
 	mc     metricCounters
 	events *eventBus
-	seq    atomic.Uint64
 }
 
 // proxyEntry holds the mutable state of one proxy.
@@ -67,9 +65,6 @@ type proxyEntry struct {
 	typ  string
 
 	state *StateMachine[ProxyState]
-
-	registered atomic.Bool
-	active     atomic.Bool
 
 	lastRegisterAt atomic.Int64
 	lastActiveAt   atomic.Int64
@@ -94,9 +89,12 @@ type workConnEntry struct {
 	lastErrCode atomic.Value // ErrorCode
 	lastErr     atomic.Value // string
 
-	// close accounting
+	// mu serializes state transitions and metric accounting so a connection's
+	// counter contribution changes atomically with its observed state.
+	mu          sync.Mutex
+	metricPhase metricPhase
+
 	closeOnce sync.Once
-	failed    atomic.Bool
 	reg       *Registry
 }
 
@@ -117,10 +115,9 @@ func (r *Registry) ClientID() string { return r.clientID }
 // ClientState returns the current client state.
 func (r *Registry) ClientState() ClientState { return r.clientState.Current() }
 
-// emit assigns a monotonic sequence and timestamp and fans the event out.
+// emit fills the scope identity and fans the event out. The monotonic sequence
+// and timestamp are assigned by the bus inside the single ordered publish entry.
 func (r *Registry) emit(scope EventScope, typ string, e StateEvent) {
-	e.Sequence = r.seq.Add(1)
-	e.Timestamp = time.Now()
 	e.Scope = scope
 	e.Type = typ
 	if e.ClientID == "" {
@@ -154,13 +151,9 @@ func (r *Registry) setClientState(s ClientState, code ErrorCode, msg string) boo
 	}
 	switch s {
 	case ClientOnline:
-		r.connected.Store(true)
 		storeTimeNano(&r.lastConnAt, time.Now())
 	case ClientReconnecting, ClientClosing:
-		r.connected.Store(false)
 		storeTimeNano(&r.lastDiscAt, time.Now())
-	case ClientClosed, ClientFailed:
-		r.connected.Store(false)
 	}
 	r.emit(ScopeClient, "state", StateEvent{
 		PreviousState: string(prev),
@@ -177,12 +170,12 @@ func (r *Registry) SetClientOnline(runID string) {
 	r.SetClientState(ClientOnline)
 }
 
-// SetClientDisconnected marks the control connection as lost. It is a no-op if
-// the client is not currently online.
+// SetClientDisconnected marks the control connection as lost by moving the
+// client to the reconnecting state. It is a no-op if the client is not
+// currently online. Because Connected is derived from state, this transition
+// flips Connected to false atomically with the state change.
 func (r *Registry) SetClientDisconnected() {
-	if r.connected.CompareAndSwap(true, false) {
-		storeTimeNano(&r.lastDiscAt, time.Now())
-	}
+	r.setClientState(ClientReconnecting, ErrNone, "")
 }
 
 // IncReconnect increments the reconnect counter and returns the new value.
@@ -197,15 +190,17 @@ func (r *Registry) SetClientError(code ErrorCode, err error) {
 	r.lastErr.Store(SanitizeError(err))
 }
 
-// ClientSnapshot returns an independent copy of client state.
+// ClientSnapshot returns an independent copy of client state. Connected is
+// derived from State so the two can never disagree.
 func (r *Registry) ClientSnapshot() ClientSnapshot {
 	code, _ := r.lastErrCode.Load().(ErrorCode)
 	msg, _ := r.lastErr.Load().(string)
 	runID, _ := r.runID.Load().(string)
+	state := r.clientState.Current()
 	return ClientSnapshot{
-		State:          r.clientState.Current(),
+		State:          state,
 		ClientID:       r.clientID,
-		Connected:      r.connected.Load(),
+		Connected:      state == ClientOnline,
 		RunID:          runID,
 		LastConnectAt:  loadTimeNano(&r.lastConnAt),
 		LastDisconnect: loadTimeNano(&r.lastDiscAt),
@@ -272,26 +267,13 @@ func (r *Registry) setProxyState(name string, s ProxyState, code ErrorCode, msg 
 	if !ok {
 		return false
 	}
-	// Update derived flags and timestamps to keep them consistent with state.
+	// Record timestamps; Registered/Active are derived from state at snapshot
+	// time so they can never disagree with the recorded state.
 	switch s {
 	case ProxyRegistered:
-		e.registered.Store(true)
 		storeTimeNano(&e.lastRegisterAt, time.Now())
 	case ProxyActive:
-		e.registered.Store(true)
-		e.active.Store(true)
 		storeTimeNano(&e.lastActiveAt, time.Now())
-	case ProxyUnavailable, ProxyFailed:
-		e.registered.Store(false)
-		e.active.Store(false)
-	case ProxyRegistering:
-		if prev == ProxyUnavailable || prev == ProxyFailed {
-			e.registered.Store(false)
-			e.active.Store(false)
-		}
-	case ProxyClosing, ProxyClosed:
-		e.registered.Store(false)
-		e.active.Store(false)
 	}
 	r.emit(ScopeProxy, "state", StateEvent{
 		ProxyName:     name,
@@ -334,12 +316,13 @@ func (r *Registry) ProxySnapshots() []ProxySnapshot {
 func (e *proxyEntry) snapshot() ProxySnapshot {
 	code, _ := e.lastErrCode.Load().(ErrorCode)
 	msg, _ := e.lastErr.Load().(string)
+	state := e.state.Current()
 	return ProxySnapshot{
 		Name:           e.name,
 		Type:           e.typ,
-		State:          e.state.Current(),
-		Registered:     e.registered.Load(),
-		Active:         e.active.Load(),
+		State:          state,
+		Registered:     state == ProxyRegistered || state == ProxyActive,
+		Active:         state == ProxyActive,
 		LastRegisterAt: loadTimeNano(&e.lastRegisterAt),
 		LastActiveAt:   loadTimeNano(&e.lastActiveAt),
 		LastErrorCode:  code,
@@ -357,7 +340,7 @@ func (r *Registry) RegisterWorkConn() *WorkConn {
 		reg:   r,
 	}
 	storeTimeNano(&e.startedAt, time.Now())
-	r.mc.incActive()
+	r.mc.incPending()
 
 	r.wcMu.Lock()
 	r.workConns[id] = e

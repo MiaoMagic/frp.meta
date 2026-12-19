@@ -17,6 +17,7 @@ package observability
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // defaultEventQueueSize is the default bounded per-subscriber queue length.
@@ -29,20 +30,37 @@ type Observer interface {
 	OnEvent(event StateEvent)
 }
 
-// Subscription is the handle returned by Subscribe. Close stops delivery and
-// releases the subscriber's resources. It is safe to call Close more than once.
+// Subscription is the handle returned by Subscribe.
+//
+// Close initiates shutdown and returns immediately; it never blocks on an
+// in-flight callback, so it is safe to call Close from inside OnEvent. After
+// Close returns the subscriber is removed from the bus and no new events are
+// enqueued to it. A callback that has already started is allowed to finish.
+// Any events still queued when Close is observed are discarded.
+//
+// Wait blocks until the subscriber's dispatch goroutine has fully exited.
+// After Wait returns no callback is running and none will ever start again.
+// Wait is the deterministic stop signal; Close alone is asynchronous.
 type Subscription interface {
 	Close()
+	Wait()
 	// DroppedEvents returns the number of events dropped because the bounded
 	// queue was full. A non-zero value indicates the observer is too slow.
+	// Events discarded by Close are not counted here.
 	DroppedEvents() uint64
 }
 
 type subscriber struct {
-	obs     Observer
-	ch      chan StateEvent
-	done    chan struct{}
-	once    sync.Once
+	obs  Observer
+	ch   chan StateEvent
+	done chan struct{}
+
+	// once guards Close so that remove + close(done) happen exactly once.
+	once sync.Once
+	// wg tracks the dispatch goroutine. Add(1) happens in subscribe before the
+	// goroutine is started, so it always precedes any caller's Wait.
+	wg sync.WaitGroup
+
 	dropped atomic.Uint64
 	bus     *eventBus
 }
@@ -54,13 +72,24 @@ func (s *subscriber) Close() {
 	})
 }
 
+func (s *subscriber) Wait() { s.wg.Wait() }
+
 func (s *subscriber) DroppedEvents() uint64 { return s.dropped.Load() }
 
 // run is the per-subscriber dispatch goroutine. It exits when done is closed.
+// The stop signal takes priority over queued events: once done is closed a
+// queued event is discarded rather than delivered, so no new callback starts
+// after Close.
 func (s *subscriber) run() {
+	defer s.wg.Done()
 	for {
 		select {
 		case ev := <-s.ch:
+			select {
+			case <-s.done:
+				return
+			default:
+			}
 			s.safeDeliver(ev)
 		case <-s.done:
 			return
@@ -77,9 +106,16 @@ func (s *subscriber) safeDeliver(ev StateEvent) {
 
 // eventBus is a non-blocking fan-out. publish never blocks: when a subscriber's
 // bounded queue is full the event is dropped and counted.
+//
+// The bus owns the global event sequence. Sequence assignment and fan-out
+// happen under the same mutex, which is the single ordered publish entry: an
+// event with sequence N is enqueued before any event with sequence N+1, so
+// every subscriber observes strictly increasing sequences (gaps are possible
+// only when its queue overflows and events are dropped).
 type eventBus struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	subs map[*subscriber]struct{}
+	seq  uint64
 }
 
 func newEventBus() *eventBus {
@@ -99,6 +135,7 @@ func (b *eventBus) subscribe(obs Observer, buffer int) *subscriber {
 	b.mu.Lock()
 	b.subs[s] = struct{}{}
 	b.mu.Unlock()
+	s.wg.Add(1)
 	go s.run()
 	return s
 }
@@ -109,20 +146,26 @@ func (b *eventBus) remove(s *subscriber) {
 	b.mu.Unlock()
 }
 
-func (b *eventBus) publish(ev StateEvent) {
-	b.mu.RLock()
+// publish assigns the next sequence and fans the event out to every subscriber.
+// The critical section only enqueues to bounded channels (never invokes
+// observers), keeping the ordered publish entry short.
+func (b *eventBus) publish(e StateEvent) {
+	b.mu.Lock()
+	b.seq++
+	e.Sequence = b.seq
+	e.Timestamp = time.Now()
 	for s := range b.subs {
 		select {
-		case s.ch <- ev:
+		case s.ch <- e:
 		default:
 			s.dropped.Add(1)
 		}
 	}
-	b.mu.RUnlock()
+	b.mu.Unlock()
 }
 
 func (b *eventBus) subscriberCount() int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return len(b.subs)
 }

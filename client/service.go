@@ -359,7 +359,6 @@ func (svr *Service) keepControllerWorking() {
 	if svr.obs != nil {
 		svr.obs.SetClientDisconnected()
 		svr.obs.IncReconnect()
-		svr.obs.SetClientState(observability.ClientReconnecting)
 	}
 
 	// There is a situation where the login is successful but due to certain reasons,

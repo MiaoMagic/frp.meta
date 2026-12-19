@@ -22,6 +22,18 @@ import (
 	"time"
 )
 
+// metricPhase is the metric bucket a work connection currently occupies. It
+// moves monotonically pending → connecting → active → terminated and is always
+// advanced under the entry's mu so counters change atomically with state.
+type metricPhase uint8
+
+const (
+	metricPending metricPhase = iota
+	metricConnecting
+	metricActive
+	metricTerminated
+)
+
 // workConnIDCounter provides a unique suffix for work connection ids.
 var workConnIDCounter atomic.Uint64
 
@@ -58,18 +70,21 @@ func (w *WorkConn) SetState(s WorkConnState, code ErrorCode, err error) bool {
 		e.lastErrCode.Store(code)
 		e.lastErr.Store(msg)
 	}
+
+	e.mu.Lock()
 	prev, ok := e.state.Transition(s)
 	if !ok {
+		e.mu.Unlock()
 		return false
 	}
-	switch s {
-	case WorkConnEstablished:
-		storeTimeNano(&e.establishedAt, time.Now())
-	case WorkConnFailed:
-		if e.failed.CompareAndSwap(false, true) {
-			e.reg.mc.incFailed()
-		}
+	if prev != s {
+		e.applyMetric(s)
 	}
+	if s == WorkConnEstablished {
+		storeTimeNano(&e.establishedAt, time.Now())
+	}
+	e.mu.Unlock()
+
 	e.reg.emit(ScopeWorkConn, "state", StateEvent{
 		ConnID:        e.id,
 		ProxyName:     e.proxyNameString(),
@@ -105,21 +120,73 @@ func (e *workConnEntry) addRecv(n uint64) {
 	e.reg.mc.addBytesReceived(n)
 }
 
+// applyMetric applies the counter deltas for a real (prev != next) state
+// transition. It is called with e.mu held, so the metric bucket and the
+// observed state can never diverge. Each bucket change happens at most once
+// because the phase only moves forward.
+func (e *workConnEntry) applyMetric(next WorkConnState) {
+	switch next {
+	case WorkConnConnecting:
+		if e.metricPhase == metricPending {
+			e.metricPhase = metricConnecting
+			e.reg.mc.decPending()
+			e.reg.mc.incConnecting()
+		}
+	case WorkConnEstablished:
+		if e.metricPhase == metricConnecting {
+			e.metricPhase = metricActive
+			e.reg.mc.decConnecting()
+			e.reg.mc.incActive()
+		}
+	case WorkConnFailed:
+		switch e.metricPhase {
+		case metricPending:
+			e.metricPhase = metricTerminated
+			e.reg.mc.decPending()
+			e.reg.mc.incFailed()
+		case metricConnecting:
+			e.metricPhase = metricTerminated
+			e.reg.mc.decConnecting()
+			e.reg.mc.incFailed()
+		case metricActive:
+			// Established then failed: it did establish, so it counts as closed
+			// (post-establishment termination) rather than a failed establish.
+			e.metricPhase = metricTerminated
+			e.reg.mc.decActive()
+			e.reg.mc.incClosed()
+		}
+	case WorkConnClosed:
+		switch e.metricPhase {
+		case metricPending:
+			e.metricPhase = metricTerminated
+			e.reg.mc.decPending()
+		case metricConnecting:
+			e.metricPhase = metricTerminated
+			e.reg.mc.decConnecting()
+		case metricActive:
+			e.metricPhase = metricTerminated
+			e.reg.mc.decActive()
+			e.reg.mc.incClosed()
+		}
+	}
+}
+
 // markClosed finalizes a work connection exactly once. It transitions to closed
-// (unless already failed), decrements the active count, and unregisters the
-// connection (moving its snapshot into the bounded history).
+// (unless already failed/closed), applies the terminal metric delta, and
+// unregisters the connection (moving its snapshot into the bounded history).
 func (e *workConnEntry) markClosed() {
 	e.closeOnce.Do(func() {
+		e.mu.Lock()
 		storeTimeNano(&e.closedAt, time.Now())
 		if cur := e.state.Current(); cur != WorkConnFailed && cur != WorkConnClosed {
 			_, _ = e.state.Transition(WorkConnClosing)
-			_, _ = e.state.Transition(WorkConnClosed)
-		}
-		e.reg.mc.decActive()
-		if !e.failed.Load() {
-			e.reg.mc.incClosed()
+			prev, _ := e.state.Transition(WorkConnClosed)
+			if prev != WorkConnClosed {
+				e.applyMetric(WorkConnClosed)
+			}
 		}
 		e.reg.removeWorkConn(e)
+		e.mu.Unlock()
 	})
 }
 

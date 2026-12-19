@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="base-path" content="__BASE_PATH__" />
+  <title>frp.meta Dashboard</title>
+  <link rel="stylesheet" href="__ASSETS__/login.css" />
+</head>
+<body>
+  <main class="login-card">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">frp</span>
+      <h1>frp.meta Dashboard</h1>
+      <p class="subtitle">Sign in to continue</p>
+    </div>
+
+    <form id="login-form" autocomplete="on" novalidate>
+      <label class="field">
+        <span>Username</span>
+        <input id="username" name="username" autocomplete="username" required autofocus />
+      </label>
+
+      <label class="field">
+        <span>Password</span>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+      </label>
+
+      <div id="challenge-block" class="challenge" hidden>
+        <label class="field">
+          <span id="challenge-question">Human verification</span>
+          <input id="challenge-answer" name="challengeAnswer" autocomplete="off" />
+        </label>
+      </div>
+
+      <div id="turnstile-block" class="turnstile" hidden>
+        <div id="turnstile-widget"></div>
+      </div>
+
+      <button type="submit" id="submit" class="submit">Sign in</button>
+      <p id="error" class="error" role="alert" hidden></p>
+    </form>
+  </main>
+
+  <script src="__ASSETS__/login.js"></script>
+</body>
+</html>

@@ -17,6 +17,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	httppkg "github.com/fatedier/frp/pkg/util/http"
@@ -26,9 +27,17 @@ import (
 
 func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper) {
 	helper.Router.HandleFunc("/healthz", healthz)
-	subRouter := helper.Router.NewRoute().Subrouter()
 
-	subRouter.Use(helper.AuthMiddleware)
+	// The dashboard routes live on their own router so the meta-dashboard
+	// security entry can wrap them as a unit while /healthz stays public.
+	subRouter := mux.NewRouter()
+
+	// In web-login mode the meta-dashboard layer owns authentication, so the
+	// official basic-auth middleware must not double-authenticate. In
+	// disabled/basic modes the official middleware is preserved unchanged.
+	if svr.dashboard == nil || !svr.dashboard.IsWeb() {
+		subRouter.Use(helper.AuthMiddleware)
+	}
 	subRouter.Use(httppkg.NewRequestLogger)
 
 	// metrics
@@ -68,6 +77,14 @@ func (svr *Service) registerRouteHandlers(helper *httppkg.RouterRegisterHelper) 
 	subRouter.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/static/", http.StatusMovedPermanently)
 	})
+
+	// Install the additive security entry (trusted proxy -> WAF -> rate limit
+	// -> authentication -> CSRF) around the original dashboard router.
+	var handler http.Handler = subRouter
+	if svr.dashboard != nil {
+		handler = svr.dashboard.Wrap(subRouter)
+	}
+	helper.Router.PathPrefix("/").Handler(handler)
 }
 
 func healthz(w http.ResponseWriter, _ *http.Request) {

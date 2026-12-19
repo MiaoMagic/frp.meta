@@ -17,6 +17,7 @@ package v1
 import (
 	"maps"
 
+	"github.com/fatedier/frp/pkg/config/types"
 	"github.com/fatedier/frp/pkg/util/util"
 )
 
@@ -64,12 +65,187 @@ type WebServerConfig struct {
 	AssetsDir string `json:"assetsDir,omitempty"`
 	// Enable golang pprof handlers.
 	PprofEnable bool `json:"pprofEnable,omitempty"`
+	// Dashboard configures the frp.meta web-login security layer. Empty values
+	// preserve official FRP behavior.
+	Dashboard DashboardConfig `json:"dashboard,omitempty"`
 	// Enable TLS if TLSConfig is not nil.
 	TLS *TLSConfig `json:"tls,omitempty"`
 }
 
 func (c *WebServerConfig) Complete() {
 	c.Addr = util.EmptyOr(c.Addr, "127.0.0.1")
+	c.Dashboard.Complete()
+}
+
+// DashboardAuthMode selects the authentication strategy for the frps dashboard.
+type DashboardAuthMode string
+
+const (
+	// DashboardAuthDisabled preserves the official unauthenticated dashboard.
+	DashboardAuthDisabled DashboardAuthMode = "disabled"
+	// DashboardAuthBasic uses the official HTTP Basic Auth (webServer.user/password).
+	DashboardAuthBasic DashboardAuthMode = "basic"
+	// DashboardAuthWeb enables the frp.meta web login flow.
+	DashboardAuthWeb DashboardAuthMode = "web"
+)
+
+// DashboardChallengeType selects the human-verification provider for web login.
+type DashboardChallengeType string
+
+const (
+	DashboardChallengeDisabled  DashboardChallengeType = "disabled"
+	DashboardChallengeCaptcha   DashboardChallengeType = "captcha"
+	DashboardChallengeTurnstile DashboardChallengeType = "turnstile"
+)
+
+// DashboardWAFMode selects the web application firewall behavior.
+type DashboardWAFMode string
+
+const (
+	DashboardWAFDisabled DashboardWAFMode = "disabled"
+	DashboardWAFMonitor  DashboardWAFMode = "monitor"
+	DashboardWAFProtect  DashboardWAFMode = "protect"
+)
+
+// DashboardTrustedProxyMode selects how forwarded client IP headers are handled.
+type DashboardTrustedProxyMode string
+
+const (
+	DashboardProxyDisabled   DashboardTrustedProxyMode = "disabled"
+	DashboardProxyStandard   DashboardTrustedProxyMode = "standard"
+	DashboardProxyCloudflare DashboardTrustedProxyMode = "cloudflare"
+)
+
+// DashboardConfig configures the frp.meta dashboard security layer. All fields
+// are additive; an empty value preserves official FRP v0.72.1 behavior.
+type DashboardConfig struct {
+	// Auth configures authentication mode and credentials.
+	Auth DashboardAuthConfig `json:"auth,omitempty"`
+	// Challenge configures human verification (CAPTCHA / Turnstile).
+	Challenge DashboardChallengeConfig `json:"challenge,omitempty"`
+	// RateLimit configures login rate limiting and progressive lockout.
+	RateLimit DashboardRateLimitConfig `json:"rateLimit,omitempty"`
+	// WAF configures the web application firewall.
+	WAF DashboardWAFConfig `json:"waf,omitempty"`
+	// TrustedProxy configures trusted proxy / Cloudflare client IP resolution.
+	TrustedProxy DashboardTrustedProxyConfig `json:"trustedProxy,omitempty"`
+	// BasePath is the URL prefix the dashboard is served under. It drives the
+	// session cookie Path and login redirect targets. Defaults to "/".
+	BasePath string `json:"basePath,omitempty"`
+}
+
+func (c *DashboardConfig) Complete() {
+	if c.Auth.Mode == "" {
+		c.Auth.Mode = DashboardAuthDisabled
+	}
+	if c.Challenge.Type == "" {
+		c.Challenge.Type = DashboardChallengeDisabled
+	}
+	if c.WAF.Mode == "" {
+		c.WAF.Mode = DashboardWAFDisabled
+	}
+	if c.TrustedProxy.Mode == "" {
+		c.TrustedProxy.Mode = DashboardProxyDisabled
+	}
+	if c.Auth.Session.IdleTimeout.Duration == 0 {
+		_ = c.Auth.Session.IdleTimeout.UnmarshalString("30m")
+	}
+	if c.Auth.Session.AbsoluteTimeout.Duration == 0 {
+		_ = c.Auth.Session.AbsoluteTimeout.UnmarshalString("12h")
+	}
+	if c.Challenge.Turnstile.Timeout.Duration == 0 {
+		_ = c.Challenge.Turnstile.Timeout.UnmarshalString("5s")
+	}
+	if c.RateLimit.Window.Duration == 0 {
+		_ = c.RateLimit.Window.UnmarshalString("10m")
+	}
+}
+
+// DashboardAuthConfig holds web-login credentials and session policy.
+type DashboardAuthConfig struct {
+	// Mode selects the authentication strategy.
+	Mode DashboardAuthMode `json:"mode,omitempty"`
+	// Username is the single administrator username for web mode.
+	Username string `json:"username,omitempty"`
+	// Password is the plaintext administrator password for web mode. It is read
+	// once at startup, hashed with Argon2id, and never retained in plaintext.
+	Password string `json:"password,omitempty"`
+	// Session configures the in-memory session store.
+	Session DashboardSessionConfig `json:"session,omitempty"`
+}
+
+// DashboardSessionConfig configures the web-login session lifecycle.
+type DashboardSessionConfig struct {
+	// IdleTimeout is the maximum time a session may be idle. Default 30m.
+	IdleTimeout types.Duration `json:"idleTimeout,omitempty"`
+	// AbsoluteTimeout is the maximum total session lifetime. Default 12h.
+	AbsoluteTimeout types.Duration `json:"absoluteTimeout,omitempty"`
+	// SecureCookie sets the Secure attribute on the session cookie. It should be
+	// true when the dashboard is served over HTTPS.
+	SecureCookie bool `json:"secureCookie,omitempty"`
+}
+
+// DashboardChallengeConfig configures human verification.
+type DashboardChallengeConfig struct {
+	// Type selects disabled, captcha, or turnstile.
+	Type DashboardChallengeType `json:"type,omitempty"`
+	// Turnstile configures Cloudflare Turnstile (used when Type is turnstile).
+	Turnstile DashboardTurnstileConfig `json:"turnstile,omitempty"`
+}
+
+// DashboardTurnstileConfig configures Cloudflare Turnstile server-side
+// verification. The secret key only ever lives server-side.
+type DashboardTurnstileConfig struct {
+	// SecretKey is the Cloudflare Turnstile secret key. Never sent to clients.
+	SecretKey string `json:"secretKey,omitempty"`
+	// SiteKey is the public site key rendered by the login page.
+	SiteKey string `json:"siteKey,omitempty"`
+	// Hostname optionally restricts accepted tokens to this hostname.
+	Hostname string `json:"hostname,omitempty"`
+	// Action optionally restricts accepted tokens to this action.
+	Action string `json:"action,omitempty"`
+	// Timeout is the siteverify request timeout. Default 5s.
+	Timeout types.Duration `json:"timeout,omitempty"`
+}
+
+// DashboardRateLimitConfig configures login failure counting and lockout.
+type DashboardRateLimitConfig struct {
+	// Thresholds maps cumulative failures to lockout durations. Defaults to
+	// 5->15m, 10->1h, 20->24h.
+	Thresholds []DashboardRateLimitThreshold `json:"thresholds,omitempty"`
+	// Window is the period over which failures are counted. Default 10m.
+	Window types.Duration `json:"window,omitempty"`
+	// MaxTrackedIPs bounds the in-memory IP tracker.
+	MaxTrackedIPs int `json:"maxTrackedIPs,omitempty"`
+	// MaxTrackedAccounts bounds the in-memory account tracker.
+	MaxTrackedAccounts int `json:"maxTrackedAccounts,omitempty"`
+}
+
+// DashboardRateLimitThreshold is a single progressive-lockout step.
+type DashboardRateLimitThreshold struct {
+	// Failures is the cumulative failure count that triggers this lockout.
+	Failures int `json:"failures,omitempty"`
+	// Lockout is the duration the key is locked once Failures is reached.
+	Lockout types.Duration `json:"lockout,omitempty"`
+}
+
+// DashboardWAFConfig configures the web application firewall.
+type DashboardWAFConfig struct {
+	// Mode selects disabled, monitor, or protect.
+	Mode DashboardWAFMode `json:"mode,omitempty"`
+	// MaxBodyBytes limits the request body size inspected/forwarded. 0 means
+	// the default of 1 MiB.
+	MaxBodyBytes int64 `json:"maxBodyBytes,omitempty"`
+}
+
+// DashboardTrustedProxyConfig configures trusted proxy client IP resolution.
+type DashboardTrustedProxyConfig struct {
+	// Mode selects disabled, standard, or cloudflare.
+	Mode DashboardTrustedProxyMode `json:"mode,omitempty"`
+	// TrustedIPs lists trusted proxy addresses (exact match).
+	TrustedIPs []string `json:"trustedIPs,omitempty"`
+	// TrustedCIDRs lists trusted proxy networks in CIDR notation.
+	TrustedCIDRs []string `json:"trustedCIDRs,omitempty"`
 }
 
 // MetricsServerConfig configures a separate listener for health checks, metrics

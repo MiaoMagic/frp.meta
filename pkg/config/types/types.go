@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -170,4 +171,78 @@ func NewPortsRangeSliceFromString(str string) ([]PortsRange, error) {
 		}
 	}
 	return out, nil
+}
+
+// Duration is a time.Duration that unmarshals from either a duration string
+// such as "30m", "1h30m", or a bare integer representing seconds. It keeps
+// the original string representation so configuration round-trips cleanly and
+// human-authored files remain readable.
+type Duration struct {
+	time.Duration
+	s string
+}
+
+// NewDuration returns a Duration from a time.Duration value.
+func NewDuration(d time.Duration) Duration {
+	return Duration{Duration: d, s: d.String()}
+}
+
+// String returns the original string representation, or the duration string
+// when the value was constructed from a time.Duration directly.
+func (d *Duration) String() string {
+	if d == nil {
+		return ""
+	}
+	if d.s != "" {
+		return d.s
+	}
+	return d.Duration.String()
+}
+
+// UnmarshalString parses a duration string such as "30m" or a bare integer
+// interpreted as seconds.
+func (d *Duration) UnmarshalString(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+
+	// Bare integers are accepted as seconds for backwards convenience.
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		d.Duration = time.Duration(n) * time.Second
+		d.s = s
+		return nil
+	}
+
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %v", s, err)
+	}
+	d.Duration = parsed
+	d.s = s
+	return nil
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	if len(b) == 4 && string(b) == "null" {
+		return nil
+	}
+
+	// Try a JSON number (seconds) first, then a string.
+	var n int64
+	if err := json.Unmarshal(b, &n); err == nil {
+		d.Duration = time.Duration(n) * time.Second
+		d.s = strconv.FormatInt(n, 10)
+		return nil
+	}
+
+	var str string
+	if err := json.Unmarshal(b, &str); err != nil {
+		return err
+	}
+	return d.UnmarshalString(str)
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(d.String())
 }

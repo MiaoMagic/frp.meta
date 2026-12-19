@@ -38,6 +38,7 @@ import (
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
+	metadashboard "github.com/fatedier/frp/pkg/meta-dashboard"
 	modelmetrics "github.com/fatedier/frp/pkg/metrics"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/nathole"
@@ -126,6 +127,9 @@ type Service struct {
 	// web server for dashboard UI and apis
 	webServer     *httppkg.Server
 	metricsServer *httppkg.Server
+	// dashboard is the additive frp.meta web-login security layer. It is nil
+	// unless web login or a dashboard security feature is enabled.
+	dashboard *metadashboard.Dashboard
 	// HTTP vhost resources are started and owned by NewService.
 	httpVhostServer   *http.Server
 	httpVhostListener net.Listener
@@ -369,6 +373,17 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			return nil, err
 		}
 		svr.webServer = ws
+
+		d, err := newDashboardLayer(&cfg.WebServer.Dashboard)
+		if err != nil {
+			return nil, fmt.Errorf("initialize dashboard security layer: %v", err)
+		}
+		if d != nil && d.Active() {
+			svr.dashboard = d
+			// The plaintext password has been consumed into an Argon2id hash;
+			// clear it from the retained configuration so only the hash remains.
+			cfg.WebServer.Dashboard.Auth.Password = ""
+		}
 	}
 	if cfg.MetricsServer.Port > 0 {
 		ms, err := httppkg.NewMetricsServer(cfg.MetricsServer, promhttp.Handler())

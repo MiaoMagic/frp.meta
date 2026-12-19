@@ -44,6 +44,9 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
 	if err := validateWebServerConfig(&c.WebServer); err != nil {
 		errs = AppendError(errs, err)
 	}
+	if err := validateDashboardConfig(&c.WebServer.Dashboard); err != nil {
+		errs = AppendError(errs, err)
+	}
 	if err := validateMetricsServerConfig(&c.MetricsServer, &c.WebServer); err != nil {
 		errs = AppendError(errs, err)
 	}

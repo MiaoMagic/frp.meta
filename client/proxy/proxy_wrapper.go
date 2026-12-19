@@ -30,6 +30,7 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/naming"
+	"github.com/fatedier/frp/pkg/observability"
 	plugin "github.com/fatedier/frp/pkg/plugin/client"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/xlog"
@@ -90,6 +91,9 @@ type Wrapper struct {
 	ctx context.Context
 
 	wireName string
+
+	// obs, when non-nil, records proxy lifecycle state transitions.
+	obs *observability.Registry
 }
 
 func NewWrapper(
@@ -101,6 +105,7 @@ func NewWrapper(
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
 	udpPacketCodec string,
+	obs ...*observability.Registry,
 ) *Wrapper {
 	baseInfo := cfg.GetBaseConfig()
 	xl := xlog.FromContextSafe(ctx).Spawn().AppendPrefix(baseInfo.Name)
@@ -119,6 +124,9 @@ func NewWrapper(
 		xl:             xl,
 		ctx:            xlog.NewContext(ctx, xl),
 		wireName:       naming.AddUserPrefix(clientCfg.User, baseInfo.Name),
+	}
+	if len(obs) > 0 {
+		pw.obs = obs[0]
 	}
 
 	if baseInfo.HealthCheck.Type != "" && baseInfo.LocalPort > 0 {
@@ -149,19 +157,31 @@ func (pw *Wrapper) SetRunningStatus(remoteAddr string, respErr string) error {
 		pw.Phase = ProxyPhaseStartErr
 		pw.Err = respErr
 		pw.lastStartErr = time.Now()
+		if pw.obs != nil {
+			pw.obs.SetProxyStateError(pw.Name, observability.ProxyFailed, observability.ErrProxyRegistration, fmt.Errorf("%s", respErr))
+		}
 		return fmt.Errorf("%s", pw.Err)
 	}
 
+	if pw.obs != nil {
+		pw.obs.SetProxyState(pw.Name, observability.ProxyRegistered)
+	}
 	if err := pw.pxy.Run(); err != nil {
 		pw.close()
 		pw.Phase = ProxyPhaseStartErr
 		pw.Err = err.Error()
 		pw.lastStartErr = time.Now()
+		if pw.obs != nil {
+			pw.obs.SetProxyStateError(pw.Name, observability.ProxyFailed, observability.ErrLocalBackend, err)
+		}
 		return err
 	}
 
 	pw.Phase = ProxyPhaseRunning
 	pw.Err = ""
+	if pw.obs != nil {
+		pw.obs.SetProxyState(pw.Name, observability.ProxyActive)
+	}
 	return nil
 }
 
@@ -175,6 +195,9 @@ func (pw *Wrapper) Start() {
 func (pw *Wrapper) Stop() {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
+	if pw.obs != nil {
+		pw.obs.SetProxyState(pw.Name, observability.ProxyClosing)
+	}
 	close(pw.closeCh)
 	close(pw.healthNotifyCh)
 	pw.pxy.Close()
@@ -183,6 +206,9 @@ func (pw *Wrapper) Stop() {
 	}
 	pw.Phase = ProxyPhaseClosed
 	pw.close()
+	if pw.obs != nil {
+		pw.obs.SetProxyState(pw.Name, observability.ProxyClosed)
+	}
 }
 
 func (pw *Wrapper) close() {
@@ -211,6 +237,9 @@ func (pw *Wrapper) checkWorker() {
 
 				xl.Tracef("change status from [%s] to [%s]", pw.Phase, ProxyPhaseWaitStart)
 				pw.Phase = ProxyPhaseWaitStart
+				if pw.obs != nil {
+					pw.obs.SetProxyState(pw.Name, observability.ProxyRegistering)
+				}
 
 				var newProxyMsg msg.NewProxy
 				pw.Cfg.MarshalToMsg(&newProxyMsg)
@@ -227,6 +256,9 @@ func (pw *Wrapper) checkWorker() {
 				pw.close()
 				xl.Tracef("change status from [%s] to [%s]", pw.Phase, ProxyPhaseCheckFailed)
 				pw.Phase = ProxyPhaseCheckFailed
+				if pw.obs != nil {
+					pw.obs.SetProxyState(pw.Name, observability.ProxyUnavailable)
+				}
 			}
 			pw.mu.Unlock()
 		}

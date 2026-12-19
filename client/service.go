@@ -36,6 +36,7 @@ import (
 	"github.com/fatedier/frp/pkg/config/v1/validation"
 	"github.com/fatedier/frp/pkg/metrics/text"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/observability"
 	"github.com/fatedier/frp/pkg/policy/security"
 	httppkg "github.com/fatedier/frp/pkg/util/http"
 	"github.com/fatedier/frp/pkg/util/log"
@@ -163,6 +164,10 @@ type Service struct {
 
 	connectorCreator func(context.Context, *v1.ClientCommonConfig) Connector
 	handleWorkConnCb func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool
+
+	// obs is the observability registry for this client. It is optional and may
+	// be nil when the Service is constructed directly (for example in tests).
+	obs *observability.Registry
 }
 
 func NewService(options ServiceOptions) (*Service, error) {
@@ -233,6 +238,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		storeSource:      storeSource,
 		connectorCreator: options.ConnectorCreator,
 		handleWorkConnCb: options.HandleWorkConnCb,
+		obs:              observability.NewRegistry(clientObservabilityID(options.Common)),
 	}
 
 	if webServer != nil {
@@ -242,6 +248,21 @@ func NewService(options ServiceOptions) (*Service, error) {
 		s.vnetController = vnet.NewController(options.Common.VirtualNet)
 	}
 	return s, nil
+}
+
+// clientObservabilityID derives a stable per-client identifier for the
+// observability registry. It falls back to the user name and then a constant.
+func clientObservabilityID(common *v1.ClientCommonConfig) string {
+	if common == nil {
+		return "frpc"
+	}
+	if common.ClientID != "" {
+		return common.ClientID
+	}
+	if common.User != "" {
+		return common.User
+	}
+	return "frpc"
 }
 
 func (svr *Service) Run(ctx context.Context) error {
@@ -259,6 +280,10 @@ func (svr *Service) Run(ctx context.Context) error {
 	defer svr.stop()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if svr.obs != nil {
+		svr.obs.SetClientState(observability.ClientStarting)
 	}
 
 	// set custom DNSServer
@@ -331,6 +356,12 @@ func (svr *Service) keepControllerWorking() {
 	}
 	<-ctl.Done()
 
+	if svr.obs != nil {
+		svr.obs.SetClientDisconnected()
+		svr.obs.IncReconnect()
+		svr.obs.SetClientState(observability.ClientReconnecting)
+	}
+
 	// There is a situation where the login is successful but due to certain reasons,
 	// the control immediately exits. It is necessary to limit the frequency of reconnection in this case.
 	// The interval for the first three retries in 1 minute will be very short, and then it will increase exponentially.
@@ -367,6 +398,9 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 
 	loginFunc := func() (bool, error) {
 		xl.Infof("try to connect to server...")
+		if svr.obs != nil {
+			svr.obs.SetClientState(observability.ClientConnecting)
+		}
 		dialer := &controlSessionDialer{
 			ctx:              svr.ctx,
 			common:           svr.common,
@@ -374,11 +408,18 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 			clientSpec:       svr.clientSpec,
 			vnetController:   svr.vnetController,
 			connectorCreator: svr.connectorCreator,
+			obs:              svr.obs,
 		}
 		sessionCtx, err := dialer.Dial(svr.runID)
 		if err != nil {
 			xl.Warnf("connect to server error: %v", err)
+			if svr.obs != nil {
+				svr.obs.SetClientError(observability.ErrNetwork, err)
+			}
 			if firstLoginExit {
+				if svr.obs != nil {
+					svr.obs.SetClientStateError(observability.ClientFailed, observability.ErrNetwork, err)
+				}
 				svr.cancel(cancelErr{Err: err})
 			}
 			return false, err
@@ -388,7 +429,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		xl.AddPrefix(xlog.LogPrefix{Name: "runID", Value: svr.runID})
 		xl.Infof("login to server success, get run id [%s]", svr.runID)
 
-		ctl, err := NewControl(svr.ctx, sessionCtx)
+		ctl, err := NewControl(svr.ctx, sessionCtx, svr.obs)
 		if err != nil {
 			sessionCtx.Conn.Close()
 			sessionCtx.Connector.Close()
@@ -414,6 +455,9 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		}
 		svr.ctl = ctl
 		svr.ctlMu.Unlock()
+		if svr.obs != nil {
+			svr.obs.SetClientOnline(svr.runID)
+		}
 		return true, nil
 	}
 
@@ -502,6 +546,9 @@ func (svr *Service) GracefulClose(d time.Duration) {
 	svr.closed = true
 	cancel := svr.cancel
 	svr.lifecycleMu.Unlock()
+	if svr.obs != nil {
+		svr.obs.SetClientState(observability.ClientClosing)
+	}
 	if cancel != nil {
 		// Once Run has claimed startup, it also owns cleanup.
 		cancel(nil)
@@ -539,6 +586,9 @@ func (svr *Service) stop() {
 		_ = svr.vnetController.Stop()
 		svr.vnetController = nil
 	}
+	if svr.obs != nil {
+		svr.obs.SetClientState(observability.ClientClosed)
+	}
 }
 
 func (svr *Service) getProxyStatus(name string) (*proxy.WorkingStatus, bool) {
@@ -567,6 +617,12 @@ func (svr *Service) StatusExporter() StatusExporter {
 	return &statusExporterImpl{
 		getProxyStatusFunc: svr.getProxyStatus,
 	}
+}
+
+// Observability returns the per-client observability registry. It is nil when
+// the Service was constructed directly without NewService.
+func (svr *Service) Observability() *observability.Registry {
+	return svr.obs
 }
 
 type StatusExporter interface {

@@ -26,6 +26,7 @@ import (
 	"github.com/fatedier/frp/client/event"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/observability"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/pkg/vnet"
@@ -45,6 +46,9 @@ type Manager struct {
 
 	ctx            context.Context
 	udpPacketCodec string
+
+	// obs, when non-nil, records proxy lifecycle state.
+	obs *observability.Registry
 }
 
 func NewManager(
@@ -54,8 +58,9 @@ func NewManager(
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
 	udpPacketCodec string,
+	obs ...*observability.Registry,
 ) *Manager {
-	return &Manager{
+	m := &Manager{
 		proxies:        make(map[string]*Wrapper),
 		msgTransporter: msgTransporter,
 		vnetController: vnetController,
@@ -65,6 +70,10 @@ func NewManager(
 		ctx:            ctx,
 		udpPacketCodec: udpPacketCodec,
 	}
+	if len(obs) > 0 {
+		m.obs = obs[0]
+	}
+	return m
 }
 
 func (pm *Manager) StartProxy(name string, remoteAddr string, serverRespErr string) error {
@@ -194,6 +203,10 @@ func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
 			delPxyNames = append(delPxyNames, name)
 			delete(pm.proxies, name)
 			pxy.Stop()
+			if pm.obs != nil {
+				pm.obs.SetProxyState(name, observability.ProxyClosed)
+				pm.obs.UnregisterProxy(name)
+			}
 		}
 	}
 	if len(delPxyNames) > 0 {
@@ -204,12 +217,15 @@ func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
 	for _, cfg := range proxyCfgs {
 		name := cfg.GetBaseConfig().Name
 		if _, ok := pm.proxies[name]; !ok {
-			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionKey, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec)
+			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionKey, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec, pm.obs)
 			if pm.inWorkConnCallback != nil {
 				pxy.SetInWorkConnCallback(pm.inWorkConnCallback)
 			}
 			pm.proxies[name] = pxy
 			addPxyNames = append(addPxyNames, name)
+			if pm.obs != nil {
+				pm.obs.RegisterProxy(name, cfg.GetBaseConfig().Type)
+			}
 
 			pxy.Start()
 		}

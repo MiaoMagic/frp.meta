@@ -29,6 +29,7 @@ import (
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/observability"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/version"
@@ -44,6 +45,9 @@ type controlSessionDialer struct {
 	vnetController *vnet.Controller
 
 	connectorCreator func(context.Context, *v1.ClientCommonConfig) Connector
+
+	// obs, when non-nil, records the client authentication phase.
+	obs *observability.Registry
 }
 
 func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, error) {
@@ -74,12 +78,18 @@ func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, erro
 		return nil, err
 	}
 
+	if d.obs != nil {
+		d.obs.SetClientState(observability.ClientAuthenticating)
+	}
 	loginResult, err := d.exchangeLogin(conn, loginMsg)
 	if err != nil {
 		return nil, err
 	}
 	loginRespMsg := loginResult.resp
 	if loginRespMsg.Error != "" {
+		if d.obs != nil {
+			d.obs.SetClientError(observability.ErrAuthentication, errors.New(loginRespMsg.Error))
+		}
 		return nil, errors.New(loginRespMsg.Error)
 	}
 

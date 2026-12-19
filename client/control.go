@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/naming"
+	"github.com/fatedier/frp/pkg/observability"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/wait"
 	"github.com/fatedier/frp/pkg/util/xlog"
@@ -78,15 +80,21 @@ type Control struct {
 	// msgDispatcher is a wrapper for control connection.
 	// It provides a channel for sending messages, and you can register handlers to process messages based on their respective types.
 	msgDispatcher *msg.Dispatcher
+
+	// obs, when non-nil, records work-connection lifecycle state.
+	obs *observability.Registry
 }
 
-func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, error) {
+func NewControl(ctx context.Context, sessionCtx *SessionContext, obs ...*observability.Registry) (*Control, error) {
 	// new xlog instance
 	ctl := &Control{
 		ctx:        ctx,
 		xl:         xlog.FromContextSafe(ctx),
 		sessionCtx: sessionCtx,
 		doneCh:     make(chan struct{}),
+	}
+	if len(obs) > 0 {
+		ctl.obs = obs[0]
 	}
 	ctl.lastPong.Store(time.Now())
 
@@ -101,6 +109,7 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		ctl.msgTransporter,
 		sessionCtx.VnetController,
 		sessionCtx.UDPPacketCodec,
+		ctl.obs,
 	)
 	ctl.vm = visitor.NewManager(ctl.ctx, sessionCtx.RunID, sessionCtx.Common,
 		ctl.connectServer, ctl.msgTransporter, sessionCtx.VnetController, sessionCtx.UDPPacketCodec)
@@ -123,10 +132,22 @@ func (ctl *Control) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn,
 
 func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 	xl := ctl.xl
+	var wc *observability.WorkConn
+	if ctl.obs != nil {
+		wc = ctl.obs.RegisterWorkConn()
+	}
+
 	workConn, err := ctl.connectServer()
 	if err != nil {
 		xl.Warnf("start new connection to server error: %v", err)
+		if wc != nil {
+			wc.SetState(observability.WorkConnFailed, observability.ErrNetwork, err)
+			wc.Close()
+		}
 		return
+	}
+	if wc != nil {
+		wc.SetState(observability.WorkConnConnecting, observability.ErrNone, nil)
 	}
 
 	m := &msg.NewWorkConn{
@@ -134,11 +155,19 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 	}
 	if err = ctl.sessionCtx.Auth.Setter.SetNewWorkConn(m); err != nil {
 		xl.Warnf("error during NewWorkConn authentication: %v", err)
+		if wc != nil {
+			wc.SetState(observability.WorkConnFailed, observability.ErrAuthentication, err)
+			wc.Close()
+		}
 		workConn.Close()
 		return
 	}
 	if err = workConn.WriteMsg(m); err != nil {
 		xl.Warnf("work connection write to server error: %v", err)
+		if wc != nil {
+			wc.SetState(observability.WorkConnFailed, observability.ErrNetwork, err)
+			wc.Close()
+		}
 		workConn.Close()
 		return
 	}
@@ -146,19 +175,34 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 	var startMsg msg.StartWorkConn
 	if err = workConn.ReadMsgInto(&startMsg); err != nil {
 		xl.Tracef("work connection closed before response StartWorkConn message: %v", err)
+		if wc != nil {
+			wc.SetState(observability.WorkConnFailed, observability.ErrNetwork, err)
+			wc.Close()
+		}
 		workConn.Close()
 		return
 	}
 	if startMsg.Error != "" {
 		xl.Errorf("StartWorkConn contains error: %s", startMsg.Error)
+		if wc != nil {
+			wc.SetState(observability.WorkConnFailed, observability.ErrRuntime, errors.New(startMsg.Error))
+			wc.Close()
+		}
 		workConn.Close()
 		return
 	}
 
 	startMsg.ProxyName = naming.StripUserPrefix(ctl.sessionCtx.Common.User, startMsg.ProxyName)
 
+	dispatchConn := workConn.Conn
+	if wc != nil {
+		wc.SetProxyName(startMsg.ProxyName)
+		wc.SetState(observability.WorkConnEstablished, observability.ErrNone, nil)
+		dispatchConn = wc.MeterConn(workConn.Conn)
+	}
+
 	// dispatch this work connection to related proxy
-	ctl.pm.HandleWorkConn(startMsg.ProxyName, workConn, &startMsg)
+	ctl.pm.HandleWorkConn(startMsg.ProxyName, dispatchConn, &startMsg)
 }
 
 func (ctl *Control) handleNewProxyResp(m msg.Message) {

@@ -140,6 +140,77 @@ func TestBodyReadErrorPreserved(t *testing.T) {
 	}
 }
 
+// oneShotErrorReader returns data and a non-EOF error in a single Read, then
+// returns EOF on all subsequent reads (it never repeats the error). This is the
+// exact case F003 must preserve.
+type oneShotErrorReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *oneShotErrorReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func TestOneShotErrorPreservedOnce(t *testing.T) {
+	e := New(ModeMonitor, 1024)
+	injected := errors.New("one-shot failure")
+	payload := []byte("one-shot-data")
+	req := httptest.NewRequest(http.MethodPost, "/", &oneShotErrorReader{data: payload, err: injected})
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+
+	_, got, err := inspectBodyOnly(e, req)
+	// The full data read before the error must be preserved.
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("one-shot data must be preserved, got %q want %q", got, payload)
+	}
+	// The original error must be observable.
+	if !errors.Is(err, injected) {
+		t.Fatalf("downstream must observe the one-shot error, got %v", err)
+	}
+}
+
+func TestOneShotErrorNotRepeated(t *testing.T) {
+	e := New(ModeMonitor, 1024)
+	injected := errors.New("one-shot failure")
+	payload := []byte("one-shot-data")
+	req := httptest.NewRequest(http.MethodPost, "/", &oneShotErrorReader{data: payload, err: injected})
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+
+	_ = e.Inspect(req)
+
+	// A downstream that keeps reading after the error must not observe the
+	// same error a second time; it should reach EOF after the replayed error.
+	buf := make([]byte, 64)
+	seen := 0
+	for {
+		n, err := req.Body.Read(buf)
+		if err != nil {
+			if errors.Is(err, injected) {
+				seen++
+			}
+			if err == io.EOF {
+				break
+			}
+			if errors.Is(err, injected) && seen > 1 {
+				t.Fatalf("one-shot error was repeated %d times", seen)
+			}
+		}
+		if n == 0 {
+			continue
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("expected the one-shot error exactly once, got %d", seen)
+	}
+}
+
 func TestEmptyBody(t *testing.T) {
 	e := New(ModeMonitor, 1024)
 	req := httptest.NewRequest(http.MethodPost, "/", nil)

@@ -242,16 +242,37 @@ func (e *Engine) inspectBody(r *http.Request) (body string, oversized bool) {
 
 	limit := e.maxBodyBytes
 	buf := make([]byte, int(limit)+1)
-	n, _ := io.ReadFull(r.Body, buf)
+	n, readErr := io.ReadFull(r.Body, buf)
 
-	// Restore the full byte stream before returning. The read error, if any, is
-	// preserved in the remainder and surfaced to downstream consumers.
-	if n > 0 {
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf[:n]), r.Body))
+	// Restore the full byte stream before returning. The consumed prefix is
+	// replayed first. A one-shot read error (n>0 with a non-EOF error) is
+	// replayed exactly once so downstream observes it without duplication; the
+	// untouched remainder follows for any data the reader still provides.
+	restored := []io.Reader{bytes.NewReader(buf[:n])}
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		restored = append(restored, &oneShotError{err: readErr})
 	}
+	restored = append(restored, r.Body)
+	r.Body = io.NopCloser(io.MultiReader(restored...))
 
 	if int64(n) > limit {
 		return string(buf[:limit]), true
 	}
 	return string(buf[:n]), false
+}
+
+// oneShotError yields a single error exactly once and then io.EOF. It is used
+// to replay a read error that a Reader returned together with data (n>0, err),
+// which per the io.Reader contract it will not necessarily return again.
+type oneShotError struct {
+	err  error
+	done bool
+}
+
+func (r *oneShotError) Read([]byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	return 0, r.err
 }

@@ -121,6 +121,9 @@ func validateDashboardConfig(c *v1.DashboardConfig) error {
 	if c.RateLimit.Window.Duration < 0 {
 		return fmt.Errorf("webServer.dashboard.rateLimit.window must not be negative")
 	}
+	if c.RateLimit.FailClosedLockout.Duration < 0 {
+		return fmt.Errorf("webServer.dashboard.rateLimit.failClosedLockout must not be negative")
+	}
 	if c.RateLimit.MaxTrackedIPs < 0 || c.RateLimit.MaxTrackedAccounts < 0 {
 		return fmt.Errorf("webServer.dashboard.rateLimit.maxTrackedIPs and maxTrackedAccounts must be non-negative")
 	}

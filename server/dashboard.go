@@ -43,6 +43,8 @@ func newDashboardLayer(cfg *v1.DashboardConfig) (*metadashboard.Dashboard, error
 			Window:             cfg.RateLimit.Window.Duration,
 			MaxTrackedIPs:      cfg.RateLimit.MaxTrackedIPs,
 			MaxTrackedAccounts: cfg.RateLimit.MaxTrackedAccounts,
+			BanDir:             cfg.RateLimit.BanDir,
+			FailClosedLockout:  cfg.RateLimit.FailClosedLockout.Duration,
 		},
 		WAF: metadashboard.WAFConfig{
 			Mode:         metawaf.Mode(cfg.WAF.Mode),

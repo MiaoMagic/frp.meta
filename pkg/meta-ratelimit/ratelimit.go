@@ -26,6 +26,12 @@ type Config struct {
 	Window time.Duration
 	// MaxEntries bounds total tracked keys (all kinds combined).
 	MaxEntries int
+	// BanStore, when non-nil, persists fail-closed bans and restores them at
+	// startup. The caller owns the store's lifecycle.
+	BanStore *BanStore
+	// FailClosedLockout is the ban duration applied to a fail-closed source.
+	// Defaults to 15 minutes when <= 0.
+	FailClosedLockout time.Duration
 }
 
 // Tracker tracks failures per key with bounded memory and automatic expiry.
@@ -36,6 +42,9 @@ type Tracker struct {
 	window     time.Duration
 	maxEntries int
 	now        func() time.Time
+
+	banStore          *BanStore
+	failClosedLockout time.Duration
 }
 
 type entry struct {
@@ -44,13 +53,13 @@ type entry struct {
 	lastSeen    time.Time
 }
 
-// failClosedLockout is returned by RecordFailure when the tracker is at
-// capacity and the new source cannot be tracked without evicting an active
-// lockout record. It is a positive duration so callers treat the attempt as
-// blocked, while never discarding an existing lockout.
-const failClosedLockout = time.Minute
+// defaultFailClosedLockout is the default ban duration applied to a fail-closed
+// source. It is returned by RecordFailure as a positive duration so callers
+// reject the attempt, and is persisted when a BanStore is configured.
+const defaultFailClosedLockout = 15 * time.Minute
 
-// New returns a Tracker. cfg.Thresholds is copied and sorted.
+// New returns a Tracker. cfg.Thresholds is copied and sorted. When cfg.BanStore
+// is non-nil, active persisted bans are restored into the tracker.
 func New(cfg Config) *Tracker {
 	thresholds := append([]Threshold(nil), cfg.Thresholds...)
 	sort.Slice(thresholds, func(i, j int) bool { return thresholds[i].Failures < thresholds[j].Failures })
@@ -60,13 +69,20 @@ func New(cfg Config) *Tracker {
 	if cfg.MaxEntries <= 0 {
 		cfg.MaxEntries = 100000
 	}
-	return &Tracker{
-		entries:    make(map[string]*entry),
-		thresholds: thresholds,
-		window:     cfg.Window,
-		maxEntries: cfg.MaxEntries,
-		now:        time.Now,
+	failClosedLockout := cfg.FailClosedLockout
+	if failClosedLockout <= 0 {
+		failClosedLockout = defaultFailClosedLockout
 	}
+	t := &Tracker{
+		entries:           make(map[string]*entry),
+		thresholds:        thresholds,
+		window:            cfg.Window,
+		maxEntries:        cfg.MaxEntries,
+		now:               time.Now,
+		banStore:          cfg.BanStore,
+		failClosedLockout: failClosedLockout,
+	}
+	return t
 }
 
 // RecordFailure records a failure for the given kind/key and returns the lockout
@@ -90,7 +106,17 @@ func (t *Tracker) RecordFailure(kind, key string) time.Duration {
 
 	// New key: make room without evicting any active lockout record.
 	if len(t.entries) >= t.maxEntries && !t.makeRoomLocked(now) {
-		return failClosedLockout
+		if t.banStore != nil {
+			ban := Ban{
+				RecordType: RecordFailClosedBan,
+				Source:     key,
+				Reason:     kind,
+				CreatedAt:  now,
+				ExpiresAt:  now.Add(t.failClosedLockout),
+			}
+			_ = t.banStore.RecordBan(ban)
+		}
+		return t.failClosedLockout
 	}
 
 	e := &entry{lastSeen: now, failures: []time.Time{now}}
@@ -111,16 +137,23 @@ func (t *Tracker) LockRemaining(kind, key string) time.Duration {
 	defer t.mu.Unlock()
 
 	now := t.now()
-	e := t.entries[kind+"\x00"+key]
-	if e == nil || e.lockedUntil.IsZero() {
-		return 0
+	id := kind + "\x00" + key
+	e := t.entries[id]
+	if e != nil && !e.lockedUntil.IsZero() {
+		remaining := e.lockedUntil.Sub(now)
+		if remaining > 0 {
+			return remaining
+		}
+		delete(t.entries, id)
 	}
-	remaining := e.lockedUntil.Sub(now)
-	if remaining <= 0 {
-		delete(t.entries, kind+"\x00"+key)
-		return 0
+
+	// Fall back to the persistent ban store (fail-closed bans survive restart).
+	if t.banStore != nil {
+		if b, ok := t.banStore.ActiveBan(kind, key, now); ok {
+			return b.ExpiresAt.Sub(now)
+		}
 	}
-	return remaining
+	return 0
 }
 
 // Reset clears all failure state for kind/key.
@@ -137,6 +170,16 @@ func (t *Tracker) Count() int {
 	return len(t.entries)
 }
 
+// BanStoreError returns the most recent persistence error from the underlying
+// ban store, or nil. Persistence failures never silently pretend to have
+// succeeded.
+func (t *Tracker) BanStoreError() error {
+	if t.banStore == nil {
+		return nil
+	}
+	return t.banStore.LastError()
+}
+
 func (t *Tracker) lockoutFor(failures int) time.Duration {
 	var lock time.Duration
 	for _, th := range t.thresholds {
@@ -150,15 +193,19 @@ func (t *Tracker) lockoutFor(failures int) time.Duration {
 }
 
 // setLockout computes and stores the lockout for an entry's current failure
-// count and returns the duration now in effect.
+// count and returns the duration now in effect. An existing active lockout
+// (for example a restored persistent ban) is never shortened by a new failure.
 func (t *Tracker) setLockout(e *entry, now time.Time) time.Duration {
 	lockFor := t.lockoutFor(len(e.failures))
 	if lockFor > 0 {
 		e.lockedUntil = now.Add(lockFor)
-	} else {
-		e.lockedUntil = time.Time{}
+		return lockFor
 	}
-	return lockFor
+	if !e.lockedUntil.IsZero() && now.Before(e.lockedUntil) {
+		return e.lockedUntil.Sub(now)
+	}
+	e.lockedUntil = time.Time{}
+	return 0
 }
 
 // makeRoomLocked frees space for a new entry following the eviction priority:

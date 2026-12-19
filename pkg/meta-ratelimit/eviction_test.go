@@ -108,7 +108,7 @@ func TestActiveLockoutProtectedFromEviction(t *testing.T) {
 
 	// The map is full of active lockouts. A new source must fail closed and no
 	// active lockout may be evicted.
-	if lock := tr.RecordFailure("ip", "new"); lock != failClosedLockout {
+	if lock := tr.RecordFailure("ip", "new"); lock != tr.failClosedLockout {
 		t.Fatalf("expected fail-closed lockout, got %v", lock)
 	}
 	if tr.Count() != 3 {

@@ -17,6 +17,7 @@ import (
 	metasesion "github.com/fatedier/frp/pkg/meta-session"
 	metatrustedproxy "github.com/fatedier/frp/pkg/meta-trustedproxy"
 	metawaf "github.com/fatedier/frp/pkg/meta-waf"
+	"github.com/fatedier/frp/pkg/util/log"
 )
 
 // AuthMode selects the dashboard authentication strategy.
@@ -88,6 +89,11 @@ type RateLimitConfig struct {
 	MaxTrackedAccounts   int
 	ChallengeWindow      time.Duration
 	ChallengeMaxRequests int
+	// BanDir enables persistent fail-closed ban storage. Empty disables it.
+	BanDir string
+	// FailClosedLockout is the ban duration applied to a fail-closed source.
+	// Defaults to 15 minutes when <= 0.
+	FailClosedLockout time.Duration
 }
 
 // Threshold is a single progressive-lockout step.
@@ -132,6 +138,7 @@ type Dashboard struct {
 	waf          *metawaf.Engine
 	loginTracker *metaratelimit.Tracker
 	challengeLim *metaratelimit.FixedWindowLimiter
+	banStore     *metaratelimit.BanStore
 	proxy        *metatrustedproxy.Resolver
 	events       *eventStore
 	assets       fs.FS
@@ -203,10 +210,27 @@ func New(cfg Config, assets fs.FS) (*Dashboard, error) {
 	for _, t := range thresholds {
 		rlThresholds = append(rlThresholds, metaratelimit.Threshold{Failures: t.Failures, Lockout: t.Lockout})
 	}
+
+	// Persistent fail-closed ban storage is opt-in via BanDir. A failure to
+	// open the store degrades to in-memory-only fail-closed (logged, never
+	// silently pretending persistence works).
+	var banStore *metaratelimit.BanStore
+	if cfg.RateLimit.BanDir != "" {
+		opened, openErr := metaratelimit.OpenBanStore(cfg.RateLimit.BanDir)
+		if openErr != nil {
+			log.Warnf("metadashboard: ban store unavailable (%v); fail-closed bans are in-memory only", openErr)
+		} else {
+			banStore = opened
+		}
+	}
+	d.banStore = banStore
+
 	d.loginTracker = metaratelimit.New(metaratelimit.Config{
-		Thresholds: rlThresholds,
-		Window:     window,
-		MaxEntries: maxEntries,
+		Thresholds:        rlThresholds,
+		Window:            window,
+		MaxEntries:        maxEntries,
+		BanStore:          banStore,
+		FailClosedLockout: cfg.RateLimit.FailClosedLockout,
 	})
 
 	challengeWindow := cfg.RateLimit.ChallengeWindow
@@ -262,6 +286,15 @@ func (d *Dashboard) IsWeb() bool {
 // Events returns a snapshot of recent security events (most recent last).
 func (d *Dashboard) Events() []SecurityEvent {
 	return d.events.snapshot()
+}
+
+// Close releases resources owned by the security layer, in particular the
+// persistent ban store (flushing pending bans and stopping its writer).
+func (d *Dashboard) Close() error {
+	if d == nil || d.banStore == nil {
+		return nil
+	}
+	return d.banStore.Close()
 }
 
 func normalizeBasePath(p string) string {

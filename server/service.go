@@ -530,6 +530,9 @@ func (svr *Service) closeResources() {
 	if svr.webServer != nil {
 		svr.webServer.Close()
 	}
+	if svr.dashboard != nil {
+		_ = svr.dashboard.Close()
+	}
 	if svr.metricsServer != nil {
 		svr.metricsServer.Close()
 	}

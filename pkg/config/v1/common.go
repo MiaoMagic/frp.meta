@@ -159,6 +159,9 @@ func (c *DashboardConfig) Complete() {
 	if c.RateLimit.Window.Duration == 0 {
 		_ = c.RateLimit.Window.UnmarshalString("10m")
 	}
+	if c.RateLimit.FailClosedLockout.Duration == 0 {
+		_ = c.RateLimit.FailClosedLockout.UnmarshalString("15m")
+	}
 }
 
 // DashboardAuthConfig holds web-login credentials and session policy.
@@ -219,6 +222,12 @@ type DashboardRateLimitConfig struct {
 	MaxTrackedIPs int `json:"maxTrackedIPs,omitempty"`
 	// MaxTrackedAccounts bounds the in-memory account tracker.
 	MaxTrackedAccounts int `json:"maxTrackedAccounts,omitempty"`
+	// BanDir enables persistent fail-closed ban storage under this directory.
+	// Empty disables persistence (in-memory only).
+	BanDir string `json:"banDir,omitempty"`
+	// FailClosedLockout is the ban duration applied to a fail-closed source.
+	// Default 15m.
+	FailClosedLockout types.Duration `json:"failClosedLockout,omitempty"`
 }
 
 // DashboardRateLimitThreshold is a single progressive-lockout step.
